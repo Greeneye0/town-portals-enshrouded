@@ -17,6 +17,9 @@ void SetClient(void* gameClient);
 bool HostsWorld();
 // On the host: entities round this place (near an end of an open portal) are sent to this player too, for 6 s.
 void RequestFarView(uint32_t playerId, float x, float z);
+// On the host: this player's game froze and may have dropped server messages; everything round
+// them is taken away for 300 ms and sent again (at most once in 20 s).
+void RequestResync(uint32_t playerId);
 bool HostAnswered();
 // Hosting: where the UI has this machine's player, to tell which player in the world is its own.
 void ObserveHostPosition(float wx, float wz);

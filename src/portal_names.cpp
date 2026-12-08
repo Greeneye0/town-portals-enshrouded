@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "layout_table.h"
 #include "portal_names.h"
 #include "portal_render.h"
 #include "portal_regions.h"
@@ -25,7 +26,8 @@ bool ReadNearestPlace(uint8_t* uiClient, float x, float z, char* out, size_t cap
     __try {
         float best = 150.0f * 150.0f;
         bool found = false;
-        for (size_t offset : {size_t(0x36ea00), size_t(0x3e6a78)}) {
+        if (!tp_layout::T.places) return false;
+        for (size_t offset : {size_t(tp_layout::T.markersA), size_t(tp_layout::T.markersB)}) { // layout_table.cpp
             auto* markers = *reinterpret_cast<uint8_t**>(uiClient + offset);
             uint64_t count = *reinterpret_cast<uint64_t*>(uiClient + offset + 8);
             if (!markers || count > 10000) continue;
@@ -50,11 +52,12 @@ bool ReadNearestPlace(uint8_t* uiClient, float x, float z, char* out, size_t cap
 
 
 // A player's display name from the client's player list (0x240-byte entries at
-// uiClient+0x4642c0, id at +0x00; name text at +0xc0, else +0xd8 - as the map mod reads it).
+// uiClient + uiClient.players (layout_table.cpp), id at +0x00; name text at +0xc0, else +0xd8 - as the map mod reads it).
 bool ReadPlayerName(uint8_t* uiClient, uint32_t playerId, char* out, size_t cap) {
     __try {
-        auto* players = *reinterpret_cast<uint8_t**>(uiClient + 0x4642c0);
-        uint64_t count = *reinterpret_cast<uint64_t*>(uiClient + 0x4642c8);
+        if (!tp_layout::T.names) return 0;
+        auto* players = *reinterpret_cast<uint8_t**>(uiClient + tp_layout::T.players);
+        uint64_t count = *reinterpret_cast<uint64_t*>(uiClient + tp_layout::T.players + 8);
         if (!players || !playerId || count > 64) return false;
         for (uint64_t i = 0; i < count; ++i) {
             uint8_t* p = players + i * 0x240;
@@ -69,8 +72,9 @@ bool ReadPlayerName(uint8_t* uiClient, uint32_t playerId, char* out, size_t cap)
 int ReadPlayerIds(uint8_t* uiClient, uint32_t* out, int cap) {
     int n = 0;
     __try {
-        auto* players = *reinterpret_cast<uint8_t**>(uiClient + 0x4642c0);
-        uint64_t count = *reinterpret_cast<uint64_t*>(uiClient + 0x4642c8);
+        if (!tp_layout::T.names) return 0;
+        auto* players = *reinterpret_cast<uint8_t**>(uiClient + tp_layout::T.players);
+        uint64_t count = *reinterpret_cast<uint64_t*>(uiClient + tp_layout::T.players + 8);
         if (!players || count > 64) return 0;
         for (uint64_t i = 0; i < count && n < cap; ++i)
             if (const uint32_t id = *reinterpret_cast<uint32_t*>(players + i * 0x240)) out[n++] = id;

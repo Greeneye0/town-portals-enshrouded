@@ -3,6 +3,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <mmsystem.h>
+#include "layout_table.h"
 #include "portal_render.h"
 #include "portal_travel.h"
 #include "portal_math.h"
@@ -121,21 +122,17 @@ DrawImageSubUvFn g_drawImageSubUv = nullptr;
 NineSliceFn g_nineSlice = nullptr;
 CreateDynamicTextureFn g_createDynamicTexture = nullptr;
 LocaTextFn g_loca = nullptr;
-// FbUiLocaLinks (assets + 0x10) -> rpgTerms (+0x40) -> rarityLegendary (+0x1dd0): a 16-byte key.
-constexpr size_t kLocaLegendary = 0x10 + 0x40 + 0x1dd0;
+// keen::FbUiBundle locatags.rpgTerms.rarityLegendary: a 16-byte key, by name from the game's reflection tables
+// (layout_table.cpp; 0x1e20 in the 11-04 and 12-01 builds).
+const uint64_t& kLocaLegendary = tp_layout::T.locaLegendary;
 std::atomic<int> g_language{-1}; // -1: not known yet (English)
 uint64_t g_nextLanguageCheck = 0;
 void** g_root = nullptr;
 bool g_ready = false;
 
-// UI Asset offsets (FbUiPrimitives at assets + 0xd3d0; 0xd250 before the 2026-11-02 patch)
-constexpr size_t kAssetCircle = 0xd3d0 + 0x00;
-constexpr size_t kAssetSoftGlow = 0xd3d0 + 0x20;
-constexpr size_t kAssetRingGlow = 0xd3d0 + 0x30;
-constexpr size_t kAssetBoxInnerGlow = 0xd3d0 + 0x120;
-constexpr size_t kAssetGlowBoxSmall = 0xd3d0 + 0x140;
-constexpr size_t kAssetRoundedBox = 0xd3d0 + 0x180;
-constexpr size_t kAssetSmallText = 0x10bbc;
+// UI asset offsets (keen::FbUiBundle, from the game's reflection tables: layout_table.cpp)
+const uint64_t& kAssetRoundedBox = tp_layout::T.assetRoundedBox;
+const uint64_t& kAssetSmallText = tp_layout::T.assetSmallText;
 
 // Portal sounds: two parts of the portal whoosh the user chose (tools/build-portal-sounds.py),
 // played with Windows audio. The game's own UI sound player (evidence:
@@ -227,7 +224,7 @@ struct Widget {
 
 uint8_t* Assets() {
     void* g = g_root ? *g_root : nullptr;
-    return g ? *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(g) + 200) : nullptr;
+    return g && tp_layout::T.bundle ? *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(g) + tp_layout::T.bundle) : nullptr;
 }
 
 uint32_t Fnv1a32(const uint8_t* p, size_t n) {
@@ -408,7 +405,7 @@ void DrawNineSliceBox(void* widgetRaw, size_t assetOffset, float x, float y, flo
 // FbUiBundle.namedStyles (+0x10bbc, UiCharacterStyle entries of 0x58 bytes: fontSize at
 // +0x20, dropShadow at +0x44): the game's interaction prompts use the outlined default
 // style, larger than the default text.
-constexpr size_t kStyleOutline = kAssetSmallText + 0x58;
+const uint64_t& kStyleOutline = tp_layout::T.assetStyleOutline; // the outlined small text (layout_table.cpp)
 alignas(16) uint8_t g_promptStyle[0x58]{};
 const uint8_t* PromptStyle(uint8_t* assets) {
     std::memcpy(g_promptStyle, assets + kStyleOutline, sizeof(g_promptStyle));
@@ -462,8 +459,9 @@ struct CameraFrame {
         if (!g || !uiClient) return false;
         auto* window = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(g) + 0x10);
         if (!window) return false;
-        std::memcpy(view, uiClient + 0x1d20, sizeof(view));
-        std::memcpy(proj, uiClient + 0x1d60, sizeof(proj));
+        if (!tp_layout::T.uiView) return false;
+        std::memcpy(view, uiClient + tp_layout::T.uiView, sizeof(view));
+        std::memcpy(proj, uiClient + tp_layout::T.uiView + 0x40, sizeof(proj));
         std::memcpy(viewport, window + 0x18, sizeof(viewport));
         if (!(viewport[2] >= 64.0f && viewport[3] >= 64.0f)) return false;
 
@@ -1649,76 +1647,51 @@ void SafeFrameBody(Widget& widget,const CameraFrame& cam,const std::vector<Porta
     }
 }
 
-template<class T>
-bool Bind(const GreeneyeHost* host,T& out,const char* pattern) {
-    out=reinterpret_cast<T>(host->find(pattern,nullptr));
-    return out!=nullptr;
-}
-
 } // namespace
 
 bool Init(const GreeneyeHost* host, void** uiRoot) {
     g_root = uiRoot;
-    bool ok = true;
-    ok &= Bind(host, g_begin, "40 53 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 48 8B D9 45 33 C0");
-    ok &= Bind(host, g_end, "48 89 5C 24 18 48 89 74 24 20 57 48 83 EC 60 80 79 20 00");
-    ok &= Bind(host, g_setSize, "48 89 54 24 08 0F 57 C0 F3 0F 10 54 24 08");
-    ok &= Bind(host, g_beginLayer, "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 50 48 8B 05 ?? ?? ?? ?? 45 8B D9 44 8B 8C 24 80 00 00 00 41 0F B6 D8");
-    ok &= Bind(host, g_endLayer, "40 53 48 83 EC 20 48 89 74 24 38 48 8B D9 48 8B 35 ?? ?? ?? ?? 48 89 7C 24 40 48 8B 79 10 48 8B 09 E8");
-    ok &= Bind(host, g_named, "48 89 5C 24 08 57 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 48 8B F9 48 8B DA 45 33 C0 48 8B 52 10 48 8B 48 18 48 89 0F 48 C7 47");
-    ok &= Bind(host, g_opaque, "40 53 48 83 EC 20 F3 0F 10 0D ?? ?? ?? ?? 48 8B D9 48 8B 49 08 0F 28 C1 0F 14 C1 66 48 0F 7E C2 E8");
-    ok &= Bind(host, g_beginLabel, "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 50 48 8B DA 41 0F B6 F9");
-    ok &= Bind(host, g_endLabel, "40 55 56 57 48 8D 6C 24 B9 48 81 EC F0 00 00 00 0F 29 BC 24 B0 00 00 00");
-    ok &= Bind(host, g_uiCtx, "48 8B 05 ?? ?? ?? ?? C3 CC CC CC CC CC CC CC CC 4C 8B 41 28");
-    ok &= Bind(host, g_image,
-               "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 60 41 0F 10 10 33 C0 C7 44 24 30 97 69 E8 F9 "
-               "48 89 44 24 34 48 8B D9 49 8B 48 08 48 8B FA 89 44 24 3C 66 48 0F 7E D0 48 0B C8 "
-               "0F 10 44 24 30 0F 11 54 24 40 0F 11 44 24 50 75 ?? 48 83 C3 10 EB ?? 48 8B 43 10 "
-               "48 8D 54 24 40 48 83 C3 10 45 33 C0");
-    ok &= Bind(host, g_drawImage, "4D 8B 09 45 8B 00 E9 ?? ?? ?? ?? CC");
-    g_drawImageSubUv = reinterpret_cast<DrawImageSubUvFn>(host->find(
-        "48 83 EC 48 48 8B 41 08 48 8B 48 50 48 8B 49 18 48 85 C9 74 36 83 79 08 04", nullptr));
-    g_nineSlice = reinterpret_cast<NineSliceFn>(host->find(
-        "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 20 57 48 83 EC 30 48 8B F2", nullptr));
+    // Every UI function and asset offset comes from the layout table (layout_table.cpp).
+    using tp_layout::T;
+    const bool ok = T.render;
+    if (ok) {
+        g_begin = reinterpret_cast<decltype(g_begin)>(T.begin);
+        g_end = reinterpret_cast<decltype(g_end)>(T.end);
+        g_setSize = reinterpret_cast<decltype(g_setSize)>(T.setSize);
+        g_beginLayer = reinterpret_cast<decltype(g_beginLayer)>(T.beginLayer);
+        g_endLayer = reinterpret_cast<decltype(g_endLayer)>(T.endLayer);
+        g_named = reinterpret_cast<decltype(g_named)>(T.named);
+        g_opaque = reinterpret_cast<decltype(g_opaque)>(T.opaque);
+        g_beginLabel = reinterpret_cast<decltype(g_beginLabel)>(T.beginLabel);
+        g_endLabel = reinterpret_cast<decltype(g_endLabel)>(T.endLabel);
+        g_uiCtx = reinterpret_cast<decltype(g_uiCtx)>(T.uiCtx);
+        g_image = reinterpret_cast<decltype(g_image)>(T.image);
+        g_drawImage = reinterpret_cast<decltype(g_drawImage)>(T.drawImage);
+        g_drawReal = reinterpret_cast<DrawRealFn>(T.drawReal);
+        g_drawImageSubUv = reinterpret_cast<DrawImageSubUvFn>(T.drawImageSubUv);
+        g_createDynamicTexture = reinterpret_cast<CreateDynamicTextureFn>(T.createDynamicTexture);
+    }
+    // Optional: without these the mod draws its own key cap and label.
+    if (T.prompts) {
+        g_nineSlice = reinterpret_cast<NineSliceFn>(T.nineSlice);
+        g_hintRow = reinterpret_cast<HintRowFn>(T.hintRow);
+        g_hintStyleInit = reinterpret_cast<HintStyleInitFn>(T.hintStyleInit);
+        g_bindingRow = reinterpret_cast<BindingRowFn>(T.bindingRow);
+    }
+    if (host->log && !(g_hintRow && g_hintStyleInit)) host->log("Town Portal: game prompt drawing not found; using the mod's own");
+    if (host->log && !g_bindingRow) host->log("Town Portal: game key-cap drawing not found; the hold row uses the mod's own");
     // Optional: without it notices stay in English.
-    g_loca = reinterpret_cast<LocaTextFn>(host->find(
-        "48 89 5C 24 10 48 89 74 24 18 55 57 41 55 41 56 41 57 48 8D AC 24 F0 F8 FF FF", nullptr));
+    g_loca = T.words ? reinterpret_cast<LocaTextFn>(T.loca) : nullptr;
     if (!g_loca && host->log) host->log("Town Portal: game text lookup not found; notices use English");
 #ifdef TOWN_PORTAL_DEV
-    // Dev sound audition only.
-    g_playUiSound = reinterpret_cast<PlayUiSoundFn>(host->find(
-        "48 8B C4 48 89 78 10 4C 89 70 18 4C 89 78 20 55 48 8B EC 48 81 EC 80 00 00 00 48 8B 79 10 4C 8B F2 4C 8B F9 83 7F 68 00", nullptr));
-    // The map's fast-travel handler loads the sound reference with movups [rax+disp32].
-    if (auto* site = static_cast<uint8_t*>(host->find(
-            "48 8B 0D ?? ?? ?? ?? 48 8D 55 A0 48 8B 81 C8 00 00 00 0F 10 80 ?? ?? ?? ?? 0F 29 45 A0 E8 ?? ?? ?? ?? 41 0F B6 8F", nullptr))) {
-        int32_t offset = 0;
-        host->read(site + 0x15, &offset, sizeof(offset));
-        if (offset > 0 && offset < 0x20000) g_fastTravelSound = uint32_t(offset);
+    // Dev sound audition only: the game's UI sound player and the map's fast travel sound.
+    if (T.dev) {
+        g_playUiSound = reinterpret_cast<PlayUiSoundFn>(T.playUiSound);
+        g_fastTravelSound = uint32_t(T.fastTravelSound);
     }
     if (host->log && !(g_playUiSound && g_fastTravelSound))
         host->log("Town Portal: native UI sounds not found; dev sound audition unavailable");
 #endif
-    // Optional: without these the mod draws its own key cap and label.
-    g_hintRow = reinterpret_cast<HintRowFn>(host->find("48 89 5C 24 18 56 48 81 EC A0 02 00 00 80 7A 2F 00", nullptr));
-    g_hintStyleInit = reinterpret_cast<HintStyleInitFn>(host->find(
-        "48 83 EC 28 45 33 C0 48 C7 41 2D 00 00 01 00 44 88 41 06", nullptr));
-    if (host->log && !(g_hintRow && g_hintStyleInit)) host->log("Town Portal: game prompt drawing not found; using the mod's own");
-    g_bindingRow = reinterpret_cast<BindingRowFn>(host->find(
-        "40 55 56 57 48 8D AC 24 E0 FC FF FF 48 81 EC 20 04 00 00 44 8B 0A 48 8B FA 4C 8B C1", nullptr));
-    if (host->log && !g_bindingRow) host->log("Town Portal: game key-cap drawing not found; the hold row uses the mod's own");
-    g_createDynamicTexture = reinterpret_cast<CreateDynamicTextureFn>(host->find(
-        "40 53 56 57 41 56 41 57 48 81 EC F0 00 00 00 48 83 7A 18 00 48 8B F2 48 8B F9", nullptr));
-
-    if (g_drawImage) {
-        auto* thunk = reinterpret_cast<uint8_t*>(g_drawImage);
-        uint8_t bytes[11]{};
-        host->read(thunk, bytes, sizeof(bytes));
-        if (bytes[6] == 0xE9) {
-            int32_t rel = 0;
-            std::memcpy(&rel, bytes + 7, 4);
-            g_drawReal = reinterpret_cast<DrawRealFn>(thunk + 11 + rel);
-        }
-    }
 
     BuildFrames();
     g_ready = ok && g_drawImageSubUv && g_createDynamicTexture;
@@ -1899,7 +1872,7 @@ void AppendPresentationStatus(char* json,uint32_t capacity) {
     uint8_t* entries=nullptr;uint32_t count=0;
     __try {
         if(assets) {
-            auto* array=assets+0x10138;
+            auto* array=assets+tp_layout::T.assetEmotes; // FbUiBundle.emotes (layout_table.cpp)
             count=at<uint32_t>(array,4);
             if(count<=64&&at<int32_t>(array,0))entries=array+at<int32_t>(array,0);
         }
@@ -1948,7 +1921,7 @@ void DrawHudFrame(uint8_t* uiClient,const std::vector<PortalInstance>& portals,
     // Reject those frames before texture lookup, raycasts, or widget creation.
     uint64_t now=GetTickCount64();
     g_observedAssets=Assets();g_observedAssetsTick=now;
-    g_localPlayerId=*reinterpret_cast<uint32_t*>(uiClient+0x18);
+    g_localPlayerId=*reinterpret_cast<uint32_t*>(uiClient+0x20);
     if (static uint32_t logged=0; g_localPlayerId!=logged) {
         logged=g_localPlayerId;
         char line[96]{};

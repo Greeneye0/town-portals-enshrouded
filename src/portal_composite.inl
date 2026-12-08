@@ -161,11 +161,11 @@ template<class F> F DeviceMethod(void* device,size_t offset){return At<F>(At<voi
 void CompositeReleaseObject(void*& object) {
     if(!object||!g_composite->graphics)return;
     auto* graphics=static_cast<uint8_t*>(g_composite->graphics);
-    auto* lock=reinterpret_cast<CRITICAL_SECTION*>(graphics+0x710);
+    auto* lock=reinterpret_cast<CRITICAL_SECTION*>(graphics+kGraphicsLock);
     EnterCriticalSection(lock);
     if(--At<uint16_t>(object,0)==0){
-        auto* pending=At<uint8_t*>(graphics,0x580);
-        Native<void(*)(void*,void**)>(0x1002d00)(pending?pending+0x20:graphics+0x510,&object);
+        auto* pending=At<uint8_t*>(graphics,kGraphicsPending);
+        Native<void(*)(void*,void**)>(0x1002d00)(pending?pending+0x20:graphics+kGraphicsFree,&object);
     }
     LeaveCriticalSection(lock);object=nullptr;
 }
@@ -352,7 +352,7 @@ bool CompositeCoordinates(void* state,const PortalEndpoint& end,bool live,float 
             // soft next to the real ones (2026-11-09).
             float fine=1.f;
             if(g_world&&g_world->scene){
-                const uint32_t shown=At<uint32_t>(reinterpret_cast<void*>(g_world->scene),0x20),rendered=At<uint32_t>(state,0xa0);
+                const uint32_t shown=At<uint32_t>(reinterpret_cast<void*>(g_world->scene),0x20),rendered=At<uint32_t>(state,kStateRenderSize+4);
                 if(shown>=360&&rendered>=180&&rendered<=shown)fine=float(rendered)/float(shown);
             }
             v[47]=IsLiveSnapshot(snapshot)?2.f+(g_liveParallax.load()>=0.5f?0.5f:0.f)+0.45f*fine+(g_innerDraw?4.f:0.f):SnapshotIsShroud(snapshot)?1.f:0.f;
@@ -570,7 +570,7 @@ void CompositeRender(void* scene,void* context) {
     CompositeSlot slots[kCompositeSlots]{};
     const uint32_t count=CompositeGather(slots,now);
     if(!count)return;
-    auto* state=At<void*>(scene,0xa0);
+    auto* state=At<void*>(scene,kViewState);
     // Native depth alternates between +120/+130 when temporal features are
     // enabled. A fixed +120 samples the previous frame every other frame.
     // Use the same selector as the engine's transparent/lighting passes.

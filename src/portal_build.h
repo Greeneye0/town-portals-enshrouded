@@ -21,7 +21,7 @@ inline bool Matches(uint32_t stamp, uint32_t size) {
         if (std::memcmp(section[i].Name, ".bind", 6) == 0) return false;
     return true;
 }
-constexpr uint32_t kClientStamp = 0x6aeb144c, kClientSize = 0x2a3f000;
-constexpr uint32_t kServerStamp = 0x6aeb143e, kServerSize = 0x1dde000;
+constexpr uint32_t kClientStamp = 0x6b0edfc6, kClientSize = 0x2a7c000;  // the 2026-12-01 patch (was 0x6aeb144c / 0x2a3f000)
+constexpr uint32_t kServerStamp = 0x6aeb143e, kServerSize = 0x1dde000;  // the 11-04 server: the dedicated server has not updated yet
 inline bool Client() { return Matches(kClientStamp, kClientSize); }
 }

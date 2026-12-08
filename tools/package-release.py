@@ -22,13 +22,21 @@ dll = root / "bin/loader/town-portal.dll"
 assert json.loads((root / "bin/loader/mod.json").read_text())["version"] == version, "build.bat first"
 # The Greeneye loader this release ships.
 loader = pathlib.Path(r"C:\Users\vansa\EnshroudedMods\GreeneyeLoader\bin\dbgcore.dll")
-assert b"1.2.3" in loader.read_bytes(), "not loader 1.2.3"
+# The newest loader: the version GreeneyeLoader's source names (src/loader.h GL_VERSION), built.
+import re
+loader_version = re.search(r'#define GL_VERSION "([0-9.]+)"', (loader.parents[1] / "src/loader.h").read_text()).group(1)
+assert f"Greeneye Loader {loader_version}".encode() in loader.read_bytes() or loader_version.encode() in loader.read_bytes(), \
+    f"GreeneyeLoader\\bin\\dbgcore.dll is not loader {loader_version}; run GreeneyeLoader\\build.bat"
 for side in ("client", "server"):
     folder = destination / side / "greeneye/town-portal"
     folder.mkdir(parents=True)
     shutil.copy2(dll, folder / dll.name)
     shutil.copy2(root / "bin/loader/mod.json", folder / "mod.json")
     shutil.copy2(loader, destination / side / "dbgcore.dll")
+    # greeneye/linux/: the Linux guide and the chain example (GreeneyeLoader/tools/linux_files.py)
+    for linux_name in ("LINUX.txt", "dinput8-chain.ini.example"):
+        (destination / side / "greeneye/linux").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(loader.parents[1] / "dist/linux" / linux_name, destination / side / "greeneye/linux" / linux_name)
 client = destination / "client/greeneye/town-portal"
 (client / "share-snapshots.enabled").touch()
 for source in sorted((root / "assets/voice").rglob("*.wav")):

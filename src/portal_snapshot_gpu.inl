@@ -89,7 +89,7 @@ bool SnapshotIsShroud(const Snapshot* s){
 bool EnsureDownload(uint8_t* root) {
     auto& gpu=*g_sharedGpu;
     if(gpu.download)return true;
-    void* context=At<void*>(root,0x128);void* graphics=At<void*>(context,8);void* heap=At<void*>(graphics,0x588);
+    void* context=At<void*>(root,0x128);void* graphics=At<void*>(context,8);void* heap=At<void*>(graphics,kGraphicsStagingHeap);
     const uint32_t frames=At<uint32_t>(graphics,0x440);
     if(!heap||!frames||frames>8||uint64_t(frames)*kShareStripeBytes>At<uint32_t>(heap,0x14)){gpu.error=4;return false;}
     alignas(8) uint8_t desc[24]{};At<void*>(desc,8)=heap;At<uint64_t>(desc,16)=kShareStripeBytes;
@@ -103,7 +103,7 @@ bool EnsureDownload(uint8_t* root) {
 bool UploadPixels(uint8_t* root,const ImageView& target,const std::vector<uint8_t>& pixels) {
     // The native uploader cannot service a request larger than its chunk.
     void* uploadGraphics=At<void*>(At<void*>(root,0x128),8);
-    void* uploadPool=At<void*>(uploadGraphics,0x5d0);
+    void* uploadPool=At<void*>(uploadGraphics,kGraphicsUploadPool);
     if(!uploadPool||At<uint64_t>(uploadPool,0x10)<sharing::kRawBytes)return false;
     alignas(16) uint8_t upload[0x80]{};uint64_t access=0x400;
     Native<void*(*)(void*,void*,const ImageView*,uint8_t,const uint64_t*)>(0x1032130)

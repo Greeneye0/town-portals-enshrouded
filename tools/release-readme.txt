@@ -1,4 +1,4 @@
-Town Portals 2.0.4 for Enshrouded
+Town Portals 2.0.7 for Enshrouded
 Saving your ass since 2026.
 
 Open a portal home from anywhere. Press T: after a short cast, a portal opens in front
@@ -9,7 +9,7 @@ HOW IT WORKS
 - Press T (OpenPortalKey in town-portal.ini) to cast. The cast takes 3 seconds and you
   cannot move during it; press Jump to cancel. The portal forms in front of you, and its
   twin forms beside your preferred Flame Altar.
-- Hold T for a second to close your portal (a portal still forming is cancelled). Your
+- Hold T for a second to close your portal (a portal still forming is canceled). Your
   own portal's prompt shows this too.
 - Walk up to either end and press E to travel (or the key you gave Interact in the game's
   controls). While the portal's prompt shows, that key is the portal's only: a grapple
@@ -80,8 +80,17 @@ Dedicated server (server admin only)
    On a rented server, upload the same files next to enshrouded_server.exe with the
    host's file manager (if it lets you add DLL files).
 
-Check: greeneye\loader.log has a line with "Town Portals 2.0.4" (the server's says
+Check: greeneye\loader.log has a line with "Town Portals 2.0.7" (the server's says
 "server companion loaded").
+Install by hand: the zip has a client and a server folder, so Vortex can't install it.
+
+Linux (Steam Deck, Proton, Wine): after copying the files,
+1. rename dbgcore.dll to dinput8.dll (Wine never loads the name dbgcore.dll), and
+2. in Steam, right-click Enshrouded > Properties > Launch Options and enter
+       WINEDLLOVERRIDES="dinput8=n,b" %command%
+greeneye\linux\LINUX.txt has the full guide: Lutris, plain Wine, dedicated servers, and what
+to do when another mod already uses dinput8.dll.
+
 Uninstall: delete greeneye\town-portal (and dbgcore.dll if no other Greeneye mod uses
 it), in the game folder and on the server.
 
@@ -94,6 +103,8 @@ SETTINGS: greeneye\town-portal\town-portal.ini (written on first start)
                          round their portal's far end). Set one to false if players get out
                          of sync on your server; changes apply within a second. Each
                          player's loader.log shows what the host uses ("host runs ...").
+  ResyncAfterFreeze=true after the game freezes for a second or more, ask the host to send
+                         what is round you again (each player's own; the host needs 2.0.5)
   LiveView=Auto          Auto (live only with the Ultra Quality preset on an NVIDIA card with
                          8 GB or more; else still pictures), Full, Balanced, Fast or Off
                          (each player's own: read from your file)
@@ -102,8 +113,60 @@ SETTINGS: greeneye\town-portal\town-portal.ini (written on first start)
   InteractKey=Auto       the key that uses a portal: Auto follows the game's Interact key
   VoiceFeedback=true
   PortalQuality=Auto     Auto, Low or High
-  PortalColor=Auto       Auto, or a colour: yellow, blue, red, green, purple, orange, cyan, pink, white, lime, teal, magenta, brown, navy, olive or maroon
+  PortalColor=Auto       Auto, or a color: yellow, blue, red, green, purple, orange, cyan, pink, white, lime, teal, magenta, brown, navy, olive or maroon
 Picture sharing: delete greeneye\town-portal\share-snapshots.enabled to turn it off.
+
+CHANGES IN 2.0.7
+- Sturdier against game updates. Town Portals (in the game and on a dedicated server) now
+  finds what it needs in the game each time it starts. If a future Enshrouded update changes
+  one of those things, only the parts that need it switch off and the rest keeps working:
+  for example, the live picture can turn off while portals still open and take you home.
+- If an update stops the cast itself, pressing T (LB+Y on a controller) shows a short notice
+  that portals are off until the mod is updated, instead of doing nothing.
+- Nothing changes in how portals work with the current game.
+
+CHANGES IN 2.0.6
+- Works with the Enshrouded hotfix of December 3, 2026: the portal's live picture is back
+  (since the hotfix, 2.0.5 showed the plain swirl).
+- The ground near you could stop being drawn after a teleport (you walked on invisible
+  ground and plants floated), and the game could freeze about 10 minutes after you last
+  looked through a portal. Both are fixed.
+- A teleport or fast travel while a portal's picture was showing could keep the loading
+  screen up for minutes. The portal's view now steps aside as soon as your own ground is
+  waiting for it.
+
+CHANGES IN 2.0.5
+- Works with the Enshrouded update of December 1, 2026. Since that update, portal trips with
+  2.0.4 started a loading screen and then never arrived.
+- Things missing after a stutter: when the game freezes for about a second or more (a long
+  hitch or loading stall), it can throw away some of the world updates it was sent, so
+  doors, chests and enemies near you vanish or stay invisible while still being there (a
+  door you can't see blocks you, an enemy you can't see hits you). Town Portals now notices
+  such a freeze and, two seconds later, asks the host to send you everything around you
+  again. This should fix the desync. The host (the dedicated server, or the player hosting
+  the game) needs Town Portals 2.0.5 for it, and every player's game too. [Portals]
+  ResyncAfterFreeze=false in town-portal.ini turns it off.
+- E with Ctrl or Alt held now reaches the game at a portal, so a dodge or another mod's Alt
+  key isn't eaten by the portal.
+- The portal's prompt and its travel now use the same reach, so E never does nothing where
+  the prompt shows, and never travels where it doesn't.
+- E is no longer lost right after you arrive, or when you turn from a portal to a chest or
+  door and press E at once.
+- T opens a portal while you sprint or dodge (Shift or Ctrl held), and pressing Shift in the
+  middle of a tap no longer opens it early.
+- On a controller, LB+Y is only taken from the game when a portal can actually be cast
+  (playing, alive, not typing or traveling). A custom Interact chord such as Pad:LB+A only
+  takes the A, and only while LB is held.
+- The portal's keys and prompt stay off while you type in another mod's text box, such as
+  the map mod's Settings search.
+- US spelling in the English text ("canceled", "traveling").
+- Comes with Greeneye Loader 1.2.5, which runs on Linux (Steam Deck, Proton) as dinput8.dll:
+  see greeneye\linux\LINUX.txt (in both the client and server folders). Nothing
+  changes on Windows.
+Reported bugs fixed:
+- Doors, chests and enemies disappearing or out of sync, mostly on dedicated servers (Nexus
+  bug 1171954, reported by netjunk; Lomack saw it too). We think this is it; please report it if it still
+  happens.
 
 KNOWN LIMITATIONS
 - The live view costs frame rate while a portal is on screen (on the RTX 5090 laptop it was

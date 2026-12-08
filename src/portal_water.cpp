@@ -1,4 +1,5 @@
 #define NOMINMAX
+#include "layout_table.h"
 #include "portal_water.h"
 #include "portal_travel.h"
 #include "portal_rules.h"
@@ -296,25 +297,15 @@ void UpdateHook(void* server, void* arg) {
 
 bool Init(const GreeneyeHost* host) {
     AddIniKey();
-    g_register = reinterpret_cast<RegisterFn>(host->find(
-        "48 83 EC 58 F2 0F 10 0A F3 0F 10 15 ?? ?? ?? ?? 48 8B 09 F2 0F 11 4C 24 30 F2 0F 10 81 84 00 00 00 44 8B 89 8C 00 00 00",
-        nullptr));
-    g_toggle = reinterpret_cast<ToggleFn>(host->find(
-        "48 89 5C 24 08 57 48 83 EC 20 48 8B 19 41 0F B6 F8 89 54 24 38 48 8D 54 24 38 48 8D 8B D8 E4 03 00 E8 ?? ?? ?? ?? 48 3B 83 E8 E4 03 00",
-        nullptr));
-    g_inWater = reinterpret_cast<InWaterFn>(host->find(
-        "48 8B C4 57 48 81 EC 90 00 00 00 48 8B 39 0F 57 DB F3 0F 10 25 ?? ?? ?? ?? 0F 29 70 E8 0F 57 F6 0F 29 78 D8 0F 57 FF F2 0F 10 87 84 00 00 00",
-        nullptr));
-    // The server's update reads the simulation first: mov rcx, [rcx+disp32].
-    if (auto* update = static_cast<uint8_t*>(host->find(
-            "48 89 5C 24 10 48 89 74 24 18 55 57 41 54 41 56 41 57 48 8B EC 48 83 EC 70 4C 8B F9 48 8B FA 48 8B 89 ?? ?? ?? ?? E8",
-            nullptr)))
-    {
-        host->read(update + 34, &g_simOffset, 4);
-        if (g_simOffset <= 0 || g_simOffset > 0x10000) g_simOffset = 0;
+    // The water functions and the server's simulation field come from the layout table (layout_table.cpp).
+    using tp_layout::T;
+    if (T.water) {
+        g_register = reinterpret_cast<RegisterFn>(T.waterRegister);
+        g_toggle = reinterpret_cast<ToggleFn>(T.waterToggle);
+        g_inWater = reinterpret_cast<InWaterFn>(T.inWater);
+        g_simOffset = int32_t(T.simOffset);
         // mov [rsp+10h],rbx / mov [rsp+18h],rsi / push rbp / push rdi / push r12: 14 bytes.
-        if (g_simOffset && g_register && g_toggle && g_inWater)
-            g_nextUpdate = reinterpret_cast<UpdateFn>(host->hook(update, reinterpret_cast<void*>(UpdateHook), 14, nullptr, 0));
+        g_nextUpdate = reinterpret_cast<UpdateFn>(host->hook(T.serverUpdate, reinterpret_cast<void*>(UpdateHook), 14, nullptr, 0));
     }
     const bool ok = g_nextUpdate != nullptr;
     if (!ok) Log("Town Portal: water simulation not found; portals don't carry water");

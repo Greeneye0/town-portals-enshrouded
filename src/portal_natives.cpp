@@ -3,7 +3,9 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
+#include "layout_table.h"
 #include "portal_build.h"
 #include "portal_natives.h"
 #include "portal_natives_table.h"
@@ -117,37 +119,34 @@ bool CrashDumpSinceArmed() {
     FindClose(find);
     return newer;
 }
-}
 
-void Resolve(const GreeneyeHost* host) {
-    g_renderReady = false;
-    g_tripped = false;
-    for (auto& e : g_entries) e.found = nullptr;
-    CheckCrashGuard(host);
-    if (g_tripped) return;
+// The layout's signatures, found in one pass over the code as it was before any hook (a signature that is not there
+// as it is goes to the loader's find, which also looks behind other mods' hooks).
+std::unordered_map<std::string, uint8_t*> g_scanned;
+std::vector<std::string> g_wanted;
+const GreeneyeHost* g_scanHost = nullptr;
+
+void Prescan(const GreeneyeHost* host) {
+    g_scanned.clear();
     uint8_t* text{};
     size_t size{};
-    if (!TextSection(text, size)) {
-        host->log("Town Portal: no code section found; native features off");
-        return;
-    }
-    // The code as it was before any hook, searched once for all signatures by first byte.
+    if (g_wanted.empty() || !TextSection(text, size)) return;
     std::vector<uint8_t> code(size);
     host->read(text, code.data(), size);
-    const size_t count = sizeof(g_entries) / sizeof(g_entries[0]);
+    const size_t count = g_wanted.size();
     std::vector<std::vector<int>> patterns(count);
     std::vector<uint32_t> bucket[256];
     size_t longest = 0;
     for (size_t i = 0; i < count; ++i) {
-        patterns[i] = Parse(g_entries[i].signature);
+        patterns[i] = Parse(g_wanted[i].c_str());
+        if (patterns[i].empty() || patterns[i][0] < 0) continue; // the loader's find answers these
         bucket[patterns[i][0]].push_back(static_cast<uint32_t>(i));
         if (patterns[i].size() > longest) longest = patterns[i].size();
     }
     std::vector<const uint8_t*> hit(count, nullptr);
     std::vector<uint8_t> hits(count, 0);
     for (size_t at = 0; at + longest <= size; ++at) {
-        const auto& candidates = bucket[code[at]];
-        for (uint32_t i : candidates) {
+        for (uint32_t i : bucket[code[at]]) {
             const auto& pattern = patterns[i];
             size_t k = 1;
             while (k < pattern.size() && (pattern[k] < 0 || code[at + k] == pattern[k])) ++k;
@@ -157,41 +156,77 @@ void Resolve(const GreeneyeHost* host) {
             }
         }
     }
+    for (size_t i = 0; i < count; ++i) {
+        if (patterns[i].empty() || patterns[i][0] < 0) continue;
+        g_scanned[g_wanted[i]] = hits[i] == 1 ? text + (hit[i] - code.data()) : hits[i] ? nullptr : host->find(g_wanted[i].c_str(), nullptr);
+    }
+}
+
+layout::Source Source(const GreeneyeHost* host) {
+    g_scanHost = host;
+    layout::Source s;
+    s.base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(s.base + reinterpret_cast<IMAGE_DOS_HEADER*>(s.base)->e_lfanew);
+    s.size = nt->OptionalHeader.SizeOfImage;
+    s.find = [](const char* pattern) -> uint8_t* {
+        if (auto it = g_scanned.find(pattern); it != g_scanned.end()) return it->second;
+        return g_scanHost->find(pattern, nullptr);
+    };
+    s.read = [](const void* p, void* out, size_t n) { g_scanHost->read(p, out, n); };
+    s.log = [](const char* line) { g_scanHost->log(line); };
+    return s;
+}
+}
+
+void ResolveLayout(const GreeneyeHost* host, bool server) {
+    // A dry run lists the signatures the table asks for; one pass over the code finds them all; then the real run.
+    {
+        layout::Source dry = Source(host);
+        dry.find = [](const char* pattern) -> uint8_t* { g_wanted.emplace_back(pattern); return nullptr; };
+        dry.log = nullptr;
+        g_wanted.clear();
+        layout::Table table(dry, "Town Portals");
+        if (server) tp_layout::ResolveServer(table); else tp_layout::ResolveClient(table);
+    }
+    Prescan(host);
+    tp_layout::T = {};
+    layout::Table table(Source(host), "Town Portals");
+    if (server) tp_layout::ResolveServer(table); else tp_layout::ResolveClient(table);
+    table.Report();
+    g_scanned.clear();
+    g_wanted.clear();
+}
+
+void Resolve(const GreeneyeHost* host) {
+    g_renderReady = false;
+    g_tripped = false;
+    for (auto& e : g_entries) e.found = nullptr;
+    CheckCrashGuard(host);
+    if (g_tripped) return;
+    // Every native function and layout guard comes from the layout table (layout_table.cpp); a missing one, or a
+    // render structure that was not found, turns native rendering off.
+    static_assert(sizeof(g_entries) / sizeof(g_entries[0]) == tp_layout::kNativeCount, "the natives table and the layout differ");
     std::string missing;
     size_t found = 0;
+    const size_t count = sizeof(g_entries) / sizeof(g_entries[0]);
     for (size_t i = 0; i < count; ++i) {
-        auto& e = g_entries[i];
-        uint8_t* live = nullptr;
-        if (hits[i] == 1) {
-            live = text + (hit[i] - code.data());
-        } else if (!hits[i]) {
-            live = host->find(e.signature, nullptr); // behind another mod's hook
-        }
-        if (live) {
-            live += e.offset;
-            if (e.follow) {
-                uint8_t call[5]{};
-                host->read(live, call, 5);
-                int32_t delta = 0;
-                std::memcpy(&delta, call + 1, 4);
-                live = call[0] == 0xe8 ? live + 5 + delta : nullptr;
-            }
-        }
-        e.found = live;
-        if (live) {
+        g_entries[i].found = tp_layout::T.native[i];
+        if (g_entries[i].found) {
             ++found;
         } else {
             if (!missing.empty()) missing += ' ';
-            missing += e.name;
+            missing += g_entries[i].name;
         }
     }
-    g_renderReady = missing.empty();
+    g_renderReady = tp_layout::T.nativeOn && missing.empty();
     char line[1024];
-    if (missing.empty())
+    if (g_renderReady)
         std::snprintf(line, sizeof(line), "Town Portal: all %zu native functions and layout checks found%s", count,
                       KnownBuild() ? "" : " on this untested game build");
-    else
+    else if (!missing.empty())
         std::snprintf(line, sizeof(line), "Town Portal: %zu of %zu native checks not found, native rendering off: %s", count - found, count, missing.c_str());
+    else
+        std::snprintf(line, sizeof(line), "Town Portal: a render structure was not found in this build (see the layout lines), native rendering off");
     host->log(line);
 }
 

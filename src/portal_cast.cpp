@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "layout_table.h"
 #include "portal_cast.h"
 #include "portal_build.h"
 #include "portal_natives.h"
@@ -7,6 +8,7 @@
 #include "portal_snapshot_timing.h"
 #include "portal_cast_data.h"
 #include "portal_shrug_data.h"
+#include "reflect.h"
 #include <iterator>
 #include <atomic>
 #include <algorithm>
@@ -33,10 +35,27 @@ uint64_t g_lastBind=0;
 // this data, so zeroing it here also stops movement on a dedicated server.
 using InputFn=uint64_t(*)(uint8_t*,void*,void*,void*,void*,void*,void*,uint64_t,void*,void*,uint64_t,void*);
 InputFn g_inputNext=nullptr;
-constexpr size_t kMovementStick=0x2b8,kStickMode=0x2c0,kDigitalInput=0x3a8;
-constexpr uint64_t kJump=1ull<<32;
-// Evade, Jump, HeadDive, Glider, Sprint.
-constexpr uint64_t kLockedInput=(1ull<<31)|kJump|(1ull<<33)|(1ull<<37)|(1ull<<53);
+// keen::ecs::ClientPlayerInputData's movementStick, movementStickInputMode and digitalInput, and the
+// keen::ecs::PlayerInputType bits locked (Evade, Jump, HeadDive, Glider, Sprint): read by name from the game's
+// reflection tables (layout_table.cpp, read in Init by ReadInputLayout). The 2026-12-01 patch moved digitalInput 0x3a8 -> 0x3b0 and Sprint
+// from bit 53 to 54; these are the 12-01 values, used only until Init has read them.
+size_t kMovementStick=0x2b8,kStickMode=0x2c0,kDigitalInput=0x3b0;
+uint64_t kJump=1ull<<32;
+uint64_t kLockedInput=(1ull<<31)|(1ull<<32)|(1ull<<33)|(1ull<<37)|(1ull<<54);
+// False when a name was missing: the movement lock (and casting with it) stays off.
+bool ReadInputLayout(const GreeneyeHost* host){
+ using tp_layout::T;
+ char line[200]{};
+ if(!T.cast||!T.inputStick||!T.inputStickMode||!T.inputDigital||!T.inputJump){
+  if(host->log)host->log("Town Portal: the game's player input layout not found by name; movement lock off");
+  return false;
+ }
+ kMovementStick=size_t(T.inputStick);kStickMode=size_t(T.inputStickMode);kDigitalInput=size_t(T.inputDigital);kJump=T.inputJump;kLockedInput=T.inputLocked;
+ std::snprintf(line,sizeof(line),"Town Portal: player input from the game's types: stick +0x%llx, mode +0x%llx, buttons +0x%llx, locked bits %llx",
+               (unsigned long long)kMovementStick,(unsigned long long)kStickMode,(unsigned long long)kDigitalInput,(unsigned long long)kLockedInput);
+ if(host->log)host->log(line);
+ return true;
+}
 std::atomic<uint64_t> g_lockUntil{0};
 std::atomic<uint64_t> g_inputCalls{0},g_blockedFrames{0},g_jumpAborts{0},g_inputFaults{0};
 std::atomic<bool> g_jumpAbort{false},g_hardLock{false};
@@ -125,8 +144,9 @@ uint64_t InputHook(uint8_t* input,void* a2,void* a3,void* a4,void* a5,void* a6,v
 }
 bool BindSafe(void* client){
  __try {
-  auto* world=get<uint8_t*>(client,0x47d4e0);auto* storage=get<void*>(client,0x1d0);
-  uint32_t local=get<uint32_t>(client,0x466b44);if(!world||!storage||!local)return false;
+  if(!tp_layout::T.clientWorld||!tp_layout::T.clientPlayer)return false;
+  auto* world=get<uint8_t*>(client,tp_layout::T.clientWorld);auto* storage=get<void*>(client,tp_layout::T.clientStorage);
+  uint32_t local=get<uint32_t>(client,tp_layout::T.clientPlayer);if(!world||!storage||!local)return false;
   local=(local&0x3f)+1;
   void* ref[3]{};g_component(ref,storage,0xb4c3563e,local);
   if(!ref[0])return false;
@@ -151,7 +171,7 @@ bool Init(const GreeneyeHost* host){
  g_stack=reinterpret_cast<StackFn>(natives::At(hooks::stackRva));
  g_next=reinterpret_cast<EvaluateFn>(host->redirectCall(site,reinterpret_cast<void*>(EvaluateHook)));
  auto* input=natives::At(hooks::inputCallRva);
- if(input&&natives::At(hooks::inputTargetRva)&&hooks::CheckInputCall(host->read,input,natives::At(hooks::inputTargetRva)))
+ if(input&&ReadInputLayout(host)&&natives::At(hooks::inputTargetRva)&&hooks::CheckInputCall(host->read,input,natives::At(hooks::inputTargetRva)))
   g_inputNext=reinterpret_cast<InputFn>(host->redirectCall(input,reinterpret_cast<void*>(InputHook)));
  if(host->log)host->log(g_inputNext?"Town Portal: chained movement lock ready; Jump cancels channel":"Town Portal: movement lock unavailable; portal casting disabled");
  if(host->log)host->log(g_next?"Town Portal: channel pose adapter loaded":"Town Portal: cast pose adapter requires a client restart");
@@ -166,8 +186,9 @@ bool SnapshotActorStates(void* client,uint64_t& states){
  states=0;
  if(!g_component||!client)return false;
  __try {
-  auto* world=get<uint8_t*>(client,0x47d4e0);auto* storage=get<void*>(client,0x1d0);
-  uint32_t local=get<uint32_t>(client,0x466b44);if(!world||!storage||!local)return false;
+  if(!tp_layout::T.clientWorld||!tp_layout::T.clientPlayer)return false;
+  auto* world=get<uint8_t*>(client,tp_layout::T.clientWorld);auto* storage=get<void*>(client,tp_layout::T.clientStorage);
+  uint32_t local=get<uint32_t>(client,tp_layout::T.clientPlayer);if(!world||!storage||!local)return false;
   local=(local&0x3f)+1;
   void* ref[3]{};g_component(ref,storage,0x3b912d39,local);
   if(!ref[0])return false;

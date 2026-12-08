@@ -151,6 +151,20 @@ inline bool VoiceFeedback() {
     return on;
 }
 
+// Whether this player's game asks the host to send their surroundings again after a freeze
+// ([Portals] ResyncAfterFreeze, on unless set false), read again at most once a second.
+inline bool ResyncAfterFreeze() {
+    static bool on = true;
+    static uint64_t readAt = 0;
+    const uint64_t now = GetTickCount64();
+    if (readAt && now - readAt <= 1000) return on;
+    readAt = now;
+    wchar_t value[16]{};
+    GetPrivateProfileStringW(L"Portals", L"ResyncAfterFreeze", L"true", value, 16, Path().c_str());
+    on = !(!_wcsicmp(value, L"false") || !_wcsicmp(value, L"0") || !_wcsicmp(value, L"no") || !_wcsicmp(value, L"off"));
+    return on;
+}
+
 // A key name to its Windows virtual-key code; 0 when not recognised.
 inline int ParseKey(const wchar_t* name) {
     std::wstring key(name);
@@ -422,7 +436,7 @@ inline Rules Current(bool hostsWorld) {
 // own loader.log: which build the host runs and which switches are in force there. A new
 // message, as 2.0.2 clients reject a rules answer (/tps2) with more than their three bits.
 // A host of 2.0.2 or older never answers.
-inline constexpr char kModVersion[] = "2.0.4";
+inline constexpr char kModVersion[] = "2.0.7";
 inline constexpr std::string_view kInfoAsk = "/tph3";
 inline constexpr std::string_view kInfoPrefix = "/tps3 ";
 struct HostInfo { char version[16]{}; uint32_t bits = 7; };

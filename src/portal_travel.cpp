@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "layout_table.h"
 #include "portal_travel.h"
 #include "portal_protocol.h"
 #include "portal_travel_signatures.h"
@@ -34,34 +35,7 @@ T field(const void* p, size_t offset) {
     return value;
 }
 
-// Verified Enshrouded build 1269579 ECS & terrain signatures
-constexpr char kPlayerPattern[] =
-    "48 89 4C 24 08 55 53 48 8D AC 24 E8 F5 FF FF 48 81 EC 18 0B 00 00 41 B8 B0 05 00 00 "
-    "48 8D 55 F0 48 8B D9 E8 ?? ?? ?? ?? 41 B8 B0 05 00 00 48 8D 55 F0 48 8B CB E8 ?? ?? ?? ?? "
-    "84 C0 0F 84 ?? ?? ?? ??";
-constexpr char kApplyPattern[] =
-    "40 55 56 48 8D AC 24 A8 FD FF FF 48 81 EC 58 03 00 00 41 B8 B0 01 00 00 48 8D 55 90 "
-    "48 8B F1 E8 ?? ?? ?? ?? 41 B8 B0 01 00 00 48 8D 55 90 48 8B CE E8 ?? ?? ?? ?? 84 C0 "
-    "0F 84 ?? ?? ?? ?? 48 89 9C 24 70 03 00 00";
-constexpr char kNextPattern[] =
-    "40 57 48 83 EC 20 4C 8B 01 48 8B FA 8B 41 08 4C 8B C9 49 3B 80 ?? 08 00 00 75 ?? 32 C0 "
-    "48 83 C4 20 5F C3 41 0F B6 80 B0 04 00 00 49 8D 88 70 04 00 00 48 89 5C 24 38 45 33 DB "
-    "41 0F B7 98 BA 04 00 00";
-constexpr char kEntityPattern[] =
-    "8B 41 08 4C 8B C2 85 C0 75 ?? 89 02 48 8B C2 C3 8D 50 FF 48 8B 01 48 03 D2 48 8B 88 "
-    "?? 08 00 00 8B 04 D1 41 89 00 49 8B C0 C3 CC CC CC CC CC CC 8B 05 ?? ?? ?? ?? 48 85 C9 "
-    "74 ?? 8B 41 10 C3 CC";
-constexpr char kRayPattern[] =
-    "48 8B C4 48 89 50 10 55 53 57 41 54 48 8D A8 58 FF FF FF 48 81 EC 88 01 00 00 41 0F 28 08 "
-    "48 8B F9 F2 0F 10 05 ?? ?? ?? ?? 49 8B D9 0F 29 70 A8 4D 8B E0 41 0F 28 31 0F 29 78 98 "
-    "0F 28 FE 44 0F 29 40 88";
-constexpr char kDirtyPattern[] =
-    "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 54 41 56 41 57 48 83 EC 30 "
-    "48 8B B1 90 02 00 00 49 8B D9 0F B7 6C 24 70 4D 8B F8 4C 8B D2 4C 8B F1 44 8B A6 DC 04 00 00 "
-    "48 85 D2";
-constexpr char kPhysicsRayPattern[] =
-    "40 53 48 81 EC B0 00 00 00 48 8B D9 48 8B 8A A0 01 00 00 48 85 C9 74 6C";
-
+// The ECS and terrain functions: layout_table.cpp.
 using NextFn = bool (*)(void*, void*, size_t);
 using EntityFn = uint32_t* (*)(void*, uint32_t*);
 using DirtyFn = void (*)(void*, uint64_t, uint64_t, uint64_t, uint16_t, uint8_t);
@@ -83,6 +57,7 @@ EntityFn g_entityOf = nullptr;
 DirtyFn g_dirty = nullptr;
 TerrainRayFn g_ray = nullptr;
 PhysicsRayFn g_physicsRay = nullptr;
+size_t g_physicsOffset = 0; // the player system block's physics accessor (layout_table.cpp)
 ReceiveFn g_receive = nullptr;
 GroundQueryFn g_groundQuery = nullptr;
 QueueCommandFn g_queueTeleport=nullptr;
@@ -523,9 +498,59 @@ constexpr uint64_t kTerrainWaitMs = 12000;
 // dodging out of it cancels it and no Teleport ever arrives: let the player go after seven.
 constexpr uint64_t kCastTimeoutMs = 7000;
 
+// A player's Transform (int64 x, y, z with 32 fraction bits, then a unit quaternion at +0x18). Its type number was 133
+// up to the 11-04 build, but type numbers change with game builds and sessions (the 2026-12-01 patch moved it, and every
+// portal trip then waited silently until it expired), so it is found on the player itself: the first of their component
+// types that holds a world position and a unit rotation, kept for this world's storage.
+uint16_t g_playerTransformType = 133;
+void* g_playerTransformStorage = nullptr;
+const uint8_t* TransformIfValid(void* storage, uint16_t type, uint32_t id) {
+    __try {
+        void* ref[2]{};
+        g_getComponent(ref, storage, &type, id);
+        const auto* t = static_cast<const uint8_t*>(ref[0]);
+        if (!t) return nullptr;
+        float norm = 0;
+        for (int i = 0; i < 4; ++i) { const float q = field<float>(t, 0x18 + i * 4); norm += q * q; }
+        const double x = static_cast<double>(field<int64_t>(t, 0x00)) * kInvFixedScale;
+        const double y = static_cast<double>(field<int64_t>(t, 0x08)) * kInvFixedScale;
+        const double z = static_cast<double>(field<int64_t>(t, 0x10)) * kInvFixedScale;
+        if (!std::isfinite(norm) || std::fabs(norm - 1) > 0.05f) return nullptr;
+        if (!(x > 100 && x < 12000 && z > 100 && z < 12000 && y > -500 && y < 3000)) return nullptr;
+        return t;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+const uint8_t* PlayerTransform(void* storage, uint32_t id) {
+    if (!g_getComponent || !storage || !id) return nullptr;
+    if (storage == g_playerTransformStorage || g_playerTransformStorage == nullptr)
+        if (const auto* t = TransformIfValid(storage, g_playerTransformType, id)) {
+            g_playerTransformStorage = storage;
+            return t;
+        }
+    static uint64_t triedAt = 0;
+    const uint64_t now = GetTickCount64();
+    if (storage == g_playerTransformStorage && now - triedAt < 5000) return nullptr;
+    triedAt = now;
+    for (uint16_t type = 1; type < 640; ++type) {
+        if (const auto* t = TransformIfValid(storage, type, id)) {
+            char line[120]{};
+            std::snprintf(line, sizeof(line), "Town Portal: player transform is component type %u in this world (was %u)",
+                          type, g_playerTransformType);
+            Log(line);
+            g_playerTransformType = type;
+            g_playerTransformStorage = storage;
+            return t;
+        }
+    }
+    return nullptr;
+}
+
 void PlayerTick(void* ctx, void* descriptors) {
     if (g_faulted) return;
-    void* physics = at<void*>(descriptors, 0x3f0);
+    // The player system's physics accessor (layout_table.cpp: +0x400 since 12-01, +0x3f0 up to the 11-04 build).
+    void* physics = g_physicsOffset ? at<void*>(descriptors, g_physicsOffset) : nullptr;
     if (physics && (at<void*>(physics, 0x1a0) || at<void*>(physics, 0x118))) {
         std::lock_guard guard(g_lock);
         if (Authority(ctx)) g_hostWorld.physics = physics;
@@ -559,10 +584,7 @@ void PlayerTick(void* ctx, void* descriptors) {
             if (other != id && tickedAt[other] && now - tickedAt[other] < 1500) alone = false;
         g_hostIdentity.OnTick(id, alone, g_localEntity.load());
         if (g_getComponent && now - g_hostSpots[id - 1].seenTick >= 100) {
-            uint16_t transformType = 133;
-            void* transformRef[2]{};
-            g_getComponent(transformRef, storage, &transformType, id);
-            if (const auto* transform = static_cast<const uint8_t*>(transformRef[0])) {
+            if (const auto* transform = PlayerTransform(storage, id)) {
                 float norm = 0;
                 for (int i = 0; i < 4; ++i) { float q = field<float>(transform, 0x18 + i * 4); norm += q * q; }
                 const float px = static_cast<float>(static_cast<double>(field<int64_t>(transform, 0x00)) * kInvFixedScale);
@@ -583,6 +605,18 @@ void PlayerTick(void* ctx, void* descriptors) {
             if (p.account != 0 && p.account == localAcc && !g_server.load() && g_hostIdentity.MayBeOwn(id, alone)) {
                 p.entity = id;
             } else {
+                // (2026-12-02: portal trips never started on a hosted world; this says which player the request waits for)
+                static uint64_t toldAt = 0;
+                if (now - toldAt > 1000) {
+                    toldAt = now;
+                    char line[200]{};
+                    std::snprintf(line, sizeof(line),
+                                  "Town Portal: travel request for player %u waits (tick player %u, account %s, server %d, alone %d, may be own %d, stage %d)",
+                                  p.entity, id, p.account == 0 ? "none" : p.account == localAcc ? "local" : "other",
+                                  g_server.load() ? 1 : 0, alone ? 1 : 0, g_hostIdentity.MayBeOwn(id, alone) ? 1 : 0,
+                                  static_cast<int>(p.stage));
+                    Log(line);
+                }
                 continue;
             }
         }
@@ -613,6 +647,14 @@ void PlayerTick(void* ctx, void* descriptors) {
                 p.native = false;
                 Log("Town Portal: player input unavailable for the native travel action; using direct position");
             } else if (at<uint32_t>(input, 0x17c) != at<uint32_t>(control, 0x54)) {
+                static uint64_t toldAt = 0;
+                if (now - toldAt > 1000) {
+                    toldAt = now;
+                    char line[160]{};
+                    std::snprintf(line, sizeof(line), "Town Portal: travel for player %u waits for a queued travel (input %u, consumed %u)",
+                                  id, at<uint32_t>(input, 0x17c), at<uint32_t>(control, 0x54));
+                    Log(line);
+                }
                 continue; // respect a travel request the player already queued; retry next tick
             } else {
                 t_injection = {input, control, command, storage, id, at<uint32_t>(control, 0x54)};
@@ -631,14 +673,13 @@ void PlayerTick(void* ctx, void* descriptors) {
         // (2707f0). Queue it at the ECS safe point, without an actor sequence.
         // ApplyTeleport still owns replication, velocity reset and streaming.
         void* queue=at<void*>(at<void*>(ctx,0),8);
-        uint16_t transformType=133;
-        void* transformRef[2]{};
         if(!queue||!g_queueTeleport||!g_notifyTeleport||!g_getComponent)continue;
-        g_getComponent(transformRef,storage,&transformType,id);
-        if(!transformRef[0])continue;
-        const auto* transform=static_cast<const uint8_t*>(transformRef[0]);
-        float norm=0;for(int i=0;i<4;++i){float q=field<float>(transform,0x18+i*4);norm+=q*q;}
-        if(!std::isfinite(norm)||std::fabs(norm-1)>0.05f)continue;
+        const auto* transform=PlayerTransform(storage,id);
+        if(!transform){
+            static uint64_t toldAt=0;
+            if(now-toldAt>2000){toldAt=now;Log("Town Portal: travel waits: the player's transform was not found");}
+            continue;
+        }
         if(!g_notifyTeleport(queue,id,id))continue;
         auto* command=static_cast<uint8_t*>(g_queueTeleport(queue,static_cast<uint8_t*>(queue)+0x10,3,0xbc,id));
         if(!command)continue;
@@ -1005,12 +1046,85 @@ void WatchSendRadius(uint8_t* ecs,uint64_t now) {
         Log(line);
     }
 }
+// Sending a player again what their game lost in a freeze. A player's game keeps the server's
+// messages in a store of about 64 ticks (FUN_1409c69b0, client +0x15f5780). When its main thread
+// stalls longer than that, it frees the oldest unapplied ("[ecsc] Message Storage full, remove
+// oldest server message tick") and discards late ones ("older than oldest storage tick").
+// The server has counted those as delivered by then (acks, FUN_14095ea70 -> FUN_1409db610), so
+// an entity created in one never reaches that game and is never sent again: a chest whose glow
+// shows with no chest, doors and enemies that block and hit unseen (captured in a dump on the
+// user's hosted world, 2026-11-25; Nexus bug 1171954). Leaving the area and coming back cures it,
+// because the server takes the entities away and sends them anew. This does the same in place:
+// once a player's game reports a freeze ("/tpr1 <player id>"), their send-radius factor (read by
+// the observer list right after this hook, radius = factor x 100 / 200 m) is held at 0 for
+// 300 ms (written every tick, after the game's clamp to 0.1): everything not always-sent is culled for them (their game destroys it), then the
+// factor goes back and the game sends it all again at its own pace (create queue, 0x400 a tick).
+constexpr uint64_t kResyncHoldMs=300,kResyncGapMs=20000,kResyncAskValidMs=10000;
+std::atomic<uint64_t> g_resyncAsked[16]{};
+struct Resync {std::atomic<bool> holding{false};float saved=1.f;uint64_t since=0,done=0;};
+Resync g_resync[16]; // server thread only, but for holding (read by Prepare)
+float* SendFactor(uint8_t* ecs,int index) {
+    __try{
+        auto* block=*reinterpret_cast<uint8_t**>(ecs+0x7bc2c8);
+        if(!block)return nullptr;
+        auto* data=*reinterpret_cast<uint8_t**>(block+8);
+        const uint32_t count=*reinterpret_cast<uint32_t*>(block+0x10);
+        if(!data||!count||count>64)return nullptr;
+        for(uint32_t i=0;i<count;++i){
+            uint8_t* state=data+size_t(i)*0x125850;
+            if(state[0]&&state[4]==index)return reinterpret_cast<float*>(state+0x125844);
+        }
+    }__except(EXCEPTION_EXECUTE_HANDLER){}
+    return nullptr;
+}
+bool ReadFloat(const float* p,float& out){__try{out=*p;return true;}__except(EXCEPTION_EXECUTE_HANDLER){return false;}}
+bool WriteFloat(float* p,float v){__try{*p=v;return true;}__except(EXCEPTION_EXECUTE_HANDLER){return false;}}
+void RunResync(uint8_t* ecs,uint64_t now) {
+    for(int i=0;i<16;++i){
+        Resync& r=g_resync[i];
+        if(r.holding.load()){
+            float* f=SendFactor(ecs,i);
+            // The game's own controller (FUN_140a1f8f0) runs before this each tick and clamps the
+            // factor to 0.1..1.0 (it would send the nearest 10 m and then climb 0.05 a second, as
+            // seen 2026-11-25): so 0 is written again every tick of the hold, and the saved value
+            // is put back in full at the end.
+            if(now-r.since<kResyncHoldMs){if(f)WriteFloat(f,0.f);continue;}
+            r.done=now;
+            if(f)WriteFloat(f,r.saved);
+            r.holding=false;
+            char line[160]{};
+            std::snprintf(line,sizeof(line),"Town Portal: player %d's game froze; what is round them was taken away and is sent again (factor %.2f restored)",i+1,double(r.saved));
+            Log(line);
+            continue;
+        }
+        const uint64_t asked=g_resyncAsked[i].load();
+        if(!asked)continue;
+        g_resyncAsked[i]=0;
+        if(now-asked>kResyncAskValidMs)continue;
+        if(r.done&&now-r.done<kResyncGapMs){
+            char line[120]{};
+            std::snprintf(line,sizeof(line),"Town Portal: player %d asked to be sent their area again; done %llu s ago, skipped",i+1,static_cast<unsigned long long>((now-r.done)/1000));
+            Log(line);
+            continue;
+        }
+        float* f=SendFactor(ecs,i);float value=-1;
+        if(!f||!ReadFloat(f,value)||!(value>=0.05f&&value<=1.05f)){ // not the layout this was read from
+            char line[140]{};
+            std::snprintf(line,sizeof(line),"Town Portal: player %d asked to be sent their area again; their send state was %s (%g), skipped",i+1,f?"not as expected":"not found",double(value));
+            Log(line);
+            continue;
+        }
+        if(!WriteFloat(f,0.f))continue;
+        r.saved=value;r.since=now;r.holding=true;
+    }
+}
 using ObserversFn=void*(*)(void* block,uint8_t* ecs,uint8_t simd);
 ObserversFn g_observers{};
 void* ObserversHook(void* block,uint8_t* ecs,uint8_t simd) {
     greeneye::Lease lease;
     if(lease&&ecs&&ecs[8]==0){ // the server's entities
         const uint64_t now=GetTickCount64();
+        RunResync(ecs,now);
         // A portal whose owner left, or whose close never arrived, is closed here once nobody
         // has rebroadcast it for 90 s, as every player's game already does (CloseSilentPortals
         // runs in the game's UI tick, which a dedicated server has none of). Without this, a
@@ -1346,6 +1460,16 @@ int HandleProtocolChat(void* store, uint8_t type, uint64_t* text, uint32_t sende
         }
         return 2;
     }
+    // "/tpr1 <player id>": that player's game froze; send them what is round them again (RunResync).
+    if (line.starts_with("/tpr1 ")) {
+        if (!isClientStore && line.size() < 24) {
+            char text[24]{};
+            std::memcpy(text, line.data() + 6, line.size() - 6);
+            unsigned id = 0;
+            if (std::sscanf(text, "%u", &id) == 1) RequestResync(id);
+        }
+        return 2;
+    }
     // "/tpw1 <portalId> <field cm> <base cm>": water at a portal's ends (-100: dry), from the host.
     if (line.starts_with("/tpw1 ")) {
         if (isClientStore && line.size() < 80) {
@@ -1360,7 +1484,7 @@ int HandleProtocolChat(void* store, uint8_t type, uint64_t* text, uint32_t sende
 
     if (line == kHelloReply) {
         if (isClientStore) {
-            auto ownHandle = at<uint32_t>(cl, 0x466b44);
+            auto ownHandle = at<uint32_t>(cl, tp_layout::T.clientPlayer);
             if (ownHandle && senderHandle == ownHandle && account) {
                 g_hostAnswered.store(true);
             }
@@ -1378,7 +1502,7 @@ int HandleProtocolChat(void* store, uint8_t type, uint64_t* text, uint32_t sende
     }
     if (rules::Rules hostRules{}; rules::ParseAnswer(line, hostRules)) {
         if (isClientStore) {
-            auto ownHandle = at<uint32_t>(cl, 0x466b44);
+            auto ownHandle = at<uint32_t>(cl, tp_layout::T.clientPlayer);
             if (ownHandle && senderHandle == ownHandle) rules::SetHost(hostRules);
         }
         return 2;
@@ -1395,7 +1519,7 @@ int HandleProtocolChat(void* store, uint8_t type, uint64_t* text, uint32_t sende
     }
     if (rules::HostInfo info{}; rules::ParseInfo(line, info)) {
         if (isClientStore) {
-            auto ownHandle = at<uint32_t>(cl, 0x466b44);
+            auto ownHandle = at<uint32_t>(cl, tp_layout::T.clientPlayer);
             if (ownHandle && senderHandle == ownHandle) {
                 static char last[200]{};
                 char text[200]{};
@@ -1657,83 +1781,65 @@ KeptPortals* KeptPortalBlock() {
 
 bool Init(const GreeneyeHost* host) {
     g_dedicatedServer = host->side == kGreeneyeServer;
-    auto* p = host->find(kPlayerPattern, nullptr);
-    auto* a = host->find(kApplyPattern, nullptr);
-    auto* n = host->find(kNextPattern, nullptr);
-    g_entityOf = reinterpret_cast<EntityFn>(host->find(kEntityPattern, nullptr));
-    g_dirty = reinterpret_cast<DirtyFn>(host->find(kDirtyPattern, nullptr));
-    g_ray = reinterpret_cast<TerrainRayFn>(host->find(kRayPattern, nullptr));
-    g_physicsRay = reinterpret_cast<PhysicsRayFn>(host->find(kPhysicsRayPattern, nullptr));
-    g_queueTeleport=reinterpret_cast<QueueCommandFn>(host->find(
-        "48 89 74 24 10 57 48 83 EC 20 44 8B 52 10 48 8B FA 41 8B C2 83 E0 0F 74 ?? 44 2B D0 41 83 C2 10 43 8D 34 0A 8B C6 48 3B 42 08 76 ?? 33 C0 48 8B 74 24 38 48 83 C4 20 5F C3 41 8B D2 48 89 5C 24 30",nullptr));
-    g_notifyTeleport=reinterpret_cast<NotifyTeleportFn>(host->find(
-        "40 53 48 83 EC 30 8B C2 41 B9 10 00 00 00 41 8B D8 89 44 24 20 45 0F B6 C1 48 8D 51 10 E8 ?? ?? ?? ?? 48 85 C0 75 ?? 48 83 C4 30 5B C3 89 58 0C B0 01 48 83 C4 30 5B C3 CC CC CC CC CC CC CC CC",nullptr));
-    g_getComponent=reinterpret_cast<GetComponentFn>(host->find(
-        "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 48 8B C3 48 83 C4 20 5B C3 CC CC CC CC CC CC CC CC CC 4C 8B D1",nullptr));
-    auto* r = host->find("40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 D8 F6 FF FF 48 81 EC 28 0A 00 00 4C 8B E9", nullptr);
-    if (!r) {
-        r = host->find("40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 98 F9 FF FF 48 81 EC 68 07 00 00 4C 8B F9", nullptr);
-    }
-    auto* chat = host->find("40 55 56 41 54 41 55 41 57 48 83 EC 30 49 8B 41 08 33 ED", nullptr);
-    auto* ground = host->find(
-        "4C 8B DC 49 89 5B 10 49 89 7B 20 41 56 48 81 EC B0 00 00 00 45 0F 29 43 C8 48 8B D9 "
-        "49 8B 08 33 C0 F3 44 0F 10 05 ?? ?? ?? ?? 4D 8B F0 41 0F 29 73 E8 48 8B FA 41 0F 29 7B D8 "
-        "66 41 89 43 19",
-        nullptr);
+    // Every function and call site comes from the layout table (layout_table.cpp).
+    using tp_layout::T;
+    auto* n = T.next;
+    g_entityOf = reinterpret_cast<EntityFn>(T.entity);
+    g_dirty = reinterpret_cast<DirtyFn>(T.dirty);
+    g_ray = reinterpret_cast<TerrainRayFn>(T.ray);
+    g_physicsRay = reinterpret_cast<PhysicsRayFn>(T.physicsRay);
+    g_queueTeleport = reinterpret_cast<QueueCommandFn>(T.queueTeleport);
+    g_notifyTeleport = reinterpret_cast<NotifyTeleportFn>(T.notifyTeleport);
+    g_getComponent = reinterpret_cast<GetComponentFn>(T.getComponent);
+    g_physicsOffset = T.physics;
+    auto* r = T.receive;
+    auto* chat = T.chatAppend;
+    auto* ground = T.ground;
 
-    if (!p || !a || !n || !g_entityOf || !g_dirty || !g_ray || !r || !chat || !ground || !g_queueTeleport || !g_notifyTeleport || !g_getComponent) {
+    if (!T.travel) {
         Log("Town Portal: missing host travel signatures");
         return false;
     }
-    if (!CallMatches(host, p + 0x35, n) || !CallMatches(host, p + 0x11c6, n) ||
-        !CallMatches(host, a + 0x31, n) || !CallMatches(host, a + 0x7be, n)) {
+    // The iterator calls, found by what they call; checked again as the loader sees them (another mod's hook).
+    if (!CallMatches(host, T.playerFirst, n) || !CallMatches(host, T.playerMore, n) ||
+        !CallMatches(host, T.applyFirst, n) || !CallMatches(host, T.applyMore, n)) {
         Log("Town Portal: iterator call sites did not match");
         return false;
     }
 
-    g_playerFirst = reinterpret_cast<NextFn>(host->redirectCall(p + 0x35, reinterpret_cast<void*>(PlayerFirst)));
-    g_playerMore = reinterpret_cast<NextFn>(host->redirectCall(p + 0x11c6, reinterpret_cast<void*>(PlayerMore)));
-    g_applyFirst = reinterpret_cast<NextFn>(host->redirectCall(a + 0x31, reinterpret_cast<void*>(ApplyFirst)));
-    g_applyMore = reinterpret_cast<NextFn>(host->redirectCall(a + 0x7be, reinterpret_cast<void*>(ApplyMore)));
+    g_playerFirst = reinterpret_cast<NextFn>(host->redirectCall(T.playerFirst, reinterpret_cast<void*>(PlayerFirst)));
+    g_playerMore = reinterpret_cast<NextFn>(host->redirectCall(T.playerMore, reinterpret_cast<void*>(PlayerMore)));
+    g_applyFirst = reinterpret_cast<NextFn>(host->redirectCall(T.applyFirst, reinterpret_cast<void*>(ApplyFirst)));
+    g_applyMore = reinterpret_cast<NextFn>(host->redirectCall(T.applyMore, reinterpret_cast<void*>(ApplyMore)));
     g_receive = reinterpret_cast<ReceiveFn>(host->hook(r, reinterpret_cast<void*>(ReceiveHook), 13, nullptr, 0));
     g_append = reinterpret_cast<AppendFn>(host->hook(chat, reinterpret_cast<void*>(AppendHook), 13, nullptr, 0));
     g_groundQuery = reinterpret_cast<GroundQueryFn>(host->hook(ground, reinterpret_cast<void*>(GroundHook), 13, nullptr, 0));
 
     // Optional (far creatures in a portal's live view): where the server lists its observers.
     // 15 bytes: a stack copy and three saves through it, no relative operands.
-    if (auto* observers = host->find("48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 4C 89 60 20 41 55 41 56 41 57 48 81 EC 60 01 00 00 4C 8B 2A 45 0F B6 E0", nullptr))
+    if (auto* observers = T.keepAreas ? T.observers : nullptr)
         g_observers = reinterpret_cast<ObserversFn>(host->hook(observers, reinterpret_cast<void*>(ObserversHook), 15, nullptr, 0));
     Log(g_observers ? "Town Portal: far creatures: the host can send a portal's far side" : "Town Portal: far creatures: observer list not found");
-    // Optional: creatures by a portal's ends are not despawned (GatherHook). The call to the
-    // gatherer sits at +0x6b in conditional_despawn; the gatherer's first 15 bytes are three
-    // saves through rsp (no relative operands).
-    {
-        auto* despawn=static_cast<const uint8_t*>(host->find("40 55 41 56 48 8D AC 24 B8 FB FF FF 48 81 EC 48 05 00 00",nullptr));
-        auto* gather=host->find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 20 48 8B 02 4C 8D 92 88 01 00 00",nullptr);
-        uint8_t op=0;
-        if(despawn)host->read(const_cast<uint8_t*>(despawn)+0x6b,&op,1);
-        if(despawn&&gather&&op==0xE8){
-            g_despawnReturn=despawn+0x70;
-            g_gather=reinterpret_cast<GatherFn>(host->hook(gather,reinterpret_cast<void*>(GatherHook),15,nullptr,0));
-        }
-        Log(g_gather?"Town Portal: creatures near open portals are kept":"Town Portal: creature despawn check not found; creatures near portals are not kept");
+    // Optional: creatures by a portal's ends are not despawned (GatherHook). The despawn check's call that leads to the
+    // gatherer (layout_table.cpp; +0x6b on 12-01); the gatherer's first 15 bytes are three saves through rsp (no
+    // relative operands).
+    if (T.keepAreas && T.despawnCall && T.gather) {
+        g_despawnReturn = T.despawnCall + 5;
+        g_gather = reinterpret_cast<GatherFn>(host->hook(T.gather, reinterpret_cast<void*>(GatherHook), 15, nullptr, 0));
     }
+    Log(g_gather?"Town Portal: creatures near open portals are kept":"Town Portal: creature despawn check not found; creatures near portals are not kept");
     // Optional: areas next to a portal's ends are not unloaded (UnloadHook). 14 bytes: a save
     // through rsp, push, sub and a compare whose flags the trampoline's jump back keeps.
-    if(auto* unload=host->find("48 89 5C 24 10 56 48 83 EC 30 80 7A 01 00",nullptr))
+    if (auto* unload = T.keepAreas ? T.unload : nullptr)
         g_unload=reinterpret_cast<UnloadFn>(host->hook(unload,reinterpret_cast<void*>(UnloadHook),14,nullptr,0));
     Log(g_unload?"Town Portal: areas next to open portals stay loaded":"Town Portal: area unload not found; areas next to portals may unload");
     rules::AddPortalsKey(L"ServerKeepAreas", rules::kServerSwitchesBlock); // existing files get the three switches
 #ifdef TOWN_PORTAL_DEV
-    if(auto* destroy=static_cast<uint8_t*>(host->find("48 89 5C 24 18 48 89 74 24 20 89 54 24 10 55 57 41 55",nullptr))){
-        uint8_t call[5]{};host->read(destroy+0x45,call,5);
-        if(call[0]==0xE8){
-            int32_t rel;std::memcpy(&rel,call+1,4);
-            g_entityIndex=reinterpret_cast<IndexFn>(destroy+0x4a+rel);
-            g_destroy=reinterpret_cast<DestroyFn>(host->hook(destroy,reinterpret_cast<void*>(DestroyHook),14,nullptr,0));
-        }
+    if(auto* destroy=T.dev?T.destroy:nullptr;destroy&&T.entityIndex){
+        g_entityIndex=reinterpret_cast<IndexFn>(T.entityIndex);
+        g_destroy=reinterpret_cast<DestroyFn>(host->hook(destroy,reinterpret_cast<void*>(DestroyHook),14,nullptr,0));
     }
-    if(auto* queue=host->find("40 53 48 83 EC 30 41 8B D8 8B C2 45 85 C0 74 ?? 48 8D 51 10 89 44 24 20 41 B9 10 00 00 00 41 B0 01",nullptr))
+    if(auto* queue=T.dev?T.queueDestroy:nullptr)
         g_queueDestroy=reinterpret_cast<QueueDestroyFn>(host->hook(queue,reinterpret_cast<void*>(QueueDestroyHook),14,nullptr,0));
     Log(g_queueDestroy?"Town Portal (dev): logging who queues destroys":"Town Portal (dev): destroy queue not found");
     Log(g_destroy?"Town Portal (dev): logging entities destroyed near portals":"Town Portal (dev): entity destroy not found");
@@ -1769,7 +1875,7 @@ void SetClient(void* gameClient) {
         g_hostAnswered = false;
     }
     if (gameClient) {
-        g_localEntity = (at<uint32_t>(gameClient, 0x466b44) & 0x3fu) + 1u;
+        g_localEntity = (at<uint32_t>(gameClient, tp_layout::T.clientPlayer) & 0x3fu) + 1u;
         if (prev != gameClient) {
             g_localAccount = LocalSteamAccount();
         }
@@ -1780,6 +1886,15 @@ void SetClient(void* gameClient) {
 }
 
 void RequestFarView(uint32_t playerId, float x, float z) { SetFarView(playerId, int(x), int(z)); }
+void RequestResync(uint32_t playerId) {
+    if (playerId < 1 || playerId > 16 || !g_observers) {
+        char line[100]{};
+        std::snprintf(line, sizeof(line), "Town Portal: a resend for player %u can't be done here%s", playerId, g_observers ? "" : " (no observer hook)");
+        Log(line);
+        return;
+    }
+    g_resyncAsked[playerId - 1] = GetTickCount64();
+}
 bool HostsWorld() {
     std::lock_guard guard(g_lock);
     return g_hostWorld.storage && GetTickCount64() - g_hostWorld.seen <= 2000;
@@ -1816,16 +1931,26 @@ Submission SubmitTeleport(uint32_t entity, const FixedPos& target) {
     {
         std::lock_guard guard(g_lock);
         if (!g_hostWorld.storage || GetTickCount64() - g_hostWorld.seen > 2000) {
+            char line[140]{};
+            std::snprintf(line, sizeof(line), "Town Portal: travel sent to the host (world seen %s, %llu ms ago)",
+                          g_hostWorld.storage ? "yes" : "no",
+                          static_cast<unsigned long long>(GetTickCount64() - g_hostWorld.seen));
+            Log(line);
             return Submission::remote;
         }
     }
     uint32_t obs = g_observedHostEntity.load();
+    const uint32_t asked = entity;
     if ((g_hostEntityConfirmed.load() || !g_server.load()) && obs != 0 && obs <= 16) {
         entity = obs;
     }
-    return QueueInternal(entity, g_localAccount.load(), GetTickCount64(), target)
-               ? Submission::queued
-               : Submission::rejected;
+    const bool queued = QueueInternal(entity, g_localAccount.load(), GetTickCount64(), target);
+    char line[160]{};
+    std::snprintf(line, sizeof(line), "Town Portal: travel %s for player %u (asked %u, observed %u, confirmed %d, account %s)",
+                  queued ? "queued" : "refused", entity, asked, obs, g_hostEntityConfirmed.load() ? 1 : 0,
+                  g_localAccount.load() ? "known" : "unknown");
+    Log(line);
+    return queued ? Submission::queued : Submission::rejected;
 }
 
 bool LocalTerrainReady(float wx, float wy, float wz) {
@@ -2090,6 +2215,10 @@ bool MarkOwnerVisitedBase(uint64_t ownerAccount) {
 }
 
 bool Prepare() {
+    // A player's send factor held at 0 by RunResync is put back by this generation first (300 ms),
+    // or they would be sent nothing until they left the server.
+    for (const auto& r : g_resync)
+        if (r.holding.load()) return false;
     g_paused = true;
     std::lock_guard guard(g_lock);
     for (const auto& p : g_requests) {

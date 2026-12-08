@@ -25,6 +25,8 @@
 #include <shlobj.h>
 #pragma comment(lib,"dxgi.lib")
 #include "portal_native_signatures.h"
+#include "layout_table.h"
+#include "portal_game_layout.h"
 
 namespace portal::sceneprobe {
 namespace {
@@ -125,12 +127,16 @@ struct WorldTemplate {
     uint64_t root{},scene{},ownedView{};
     uint32_t originalSlots{},reservedSlots{},worldBound{},ownedBound{};
     uint32_t creations{},destructions{};
-    uint8_t creation[0xc4]{},binding[0x60]{};
+    uint8_t creation[kViewDescriptionSize]{},binding[0x60]{};
 };
 WorldTemplate* g_world{};
 struct NativeThreads {uint32_t create{},bind{},update{},render{},destroy{};};
 NativeThreads* g_nativeThreads{};
 std::atomic<bool> g_renderOnce{};
+// Set by an explicit MCP renderView / liveView probe (ProcessTargetRequest 11/12): the one
+// render that may use the player's own camera pose. Every other second-camera render is a
+// live-view (destination) frame; see RenderOwnedOnce.
+std::atomic<bool> g_explicitRender{};
 std::atomic<bool> g_ownedPrepared{};
 uint64_t g_ownedRenderCalls{},g_ownedRenderTick{};
 uint32_t g_ownedRenderFlags{};
@@ -203,7 +209,7 @@ CRITICAL_SECTION* GraphicsLock() {
     __try {
         if(!g_target||!g_target->color.context)return nullptr;
         auto* graphics=*reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(g_target->color.context)+8);
-        return graphics?reinterpret_cast<CRITICAL_SECTION*>(graphics+0x710):nullptr;
+        return graphics?reinterpret_cast<CRITICAL_SECTION*>(graphics+kGraphicsLock):nullptr;
     } __except(EXCEPTION_EXECUTE_HANDLER) {return nullptr;}
 }
 long GraphicsLockDepth(CRITICAL_SECTION* lock) {
@@ -287,7 +293,7 @@ template<class T> T& At(void* p,size_t offset) {
 // The world scene's render state (view +a0), or null once ViewDestroyHook cleared the scene:
 // leaving a world destroys it while the upscale pass keeps running. Read under g_lock.
 uint8_t* WorldState() {
-    return g_world&&g_world->scene?At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),0xa0):nullptr;
+    return g_world&&g_world->scene?At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),kViewState):nullptr;
 }
 #include "portal_composite.inl"
 // The live view: the second camera stands where the viewer's eye is, carried through the portal
@@ -502,9 +508,9 @@ void ApplyOwnedSize(bool live) {
         }
     }
     uint32_t width=kOwnedWidth,height=kOwnedHeight;
-    auto* state=g_target&&g_target->view?At<uint8_t*>(g_target->view,0xa0):nullptr;
+    auto* state=g_target&&g_target->view?At<uint8_t*>(g_target->view,kViewState):nullptr;
     // Only a view made with the feature, of the size this was written for.
-    o.able=g_renderScale&&state&&(At<uint32_t>(state,0x10)&0x4000000u)&&At<uint64_t>(state,0xac)==(uint64_t(kOwnedHeight)<<32|kOwnedWidth);
+    o.able=g_renderScale&&state&&(At<uint32_t>(state,0x10)&0x4000000u)&&At<uint64_t>(state,kStateFullSize)==(uint64_t(kOwnedHeight)<<32|kOwnedWidth);
     if(o.able&&live&&!o.fixed){width=o.forcedWidth?o.forcedWidth:o.wantWidth;height=o.forcedHeight?o.forcedHeight:o.wantHeight;}
     if(width!=o.width||height!=o.height){
         ++o.changes;
@@ -643,7 +649,7 @@ void* EffectTickHook(void* out,uint8_t* viewPart,void* scope,void* viewParameter
                 with[0]=with[1]=without[0]=without[1]=many[0]=many[1]=0;
                 // The list counters: what the step is given (view parameters +0x138..+0x158) against the
                 // view state's own (+0xb50..+0xb7c), with each counter's record (offset, last value).
-                auto* st=who==0?(g_target&&g_target->view?At<uint8_t*>(g_target->view,0xa0):nullptr):WorldState();
+                auto* st=who==0?(g_target&&g_target->view?At<uint8_t*>(g_target->view,kViewState):nullptr):WorldState();
                 auto* manager=At<uint8_t*>(system,8);
                 auto* table=manager?At<uint8_t*>(manager,0x158):nullptr;
                 auto* records=table?At<uint8_t*>(table,0x48):nullptr;
@@ -685,7 +691,7 @@ void* EffectTickHook(void* out,uint8_t* viewPart,void* scope,void* viewParameter
             std::fclose(file);
         }
     }
-    auto* state=At<uint8_t*>(g_target->view,0xa0);
+    auto* state=At<uint8_t*>(g_target->view,kViewState);
     auto* system=At<uint8_t*>(viewPart,0);
     auto* manager=system?At<uint8_t*>(system,8):nullptr;
     if(off||!state||At<uint8_t*>(state,0x9a8)!=viewPart||!manager)return g_effectTick(out,viewPart,scope,viewParameters);
@@ -709,15 +715,15 @@ void TableFillHook(void* scope,void* buffer,uint64_t offset,uint64_t size,uint32
 void RenderScaleHook(uint8_t* state,float scale) {
     greeneye::Lease lease;
     if(lease&&g_ownedAspectNow>0&&g_ownedSize.able&&state){
-        const uint64_t most=At<uint64_t>(state,0xac);
+        const uint64_t most=At<uint64_t>(state,kStateFullSize);
         if(most==(uint64_t(kOwnedHeight)<<32|kOwnedWidth)){
-            At<uint64_t>(state,0xac)=uint64_t(g_ownedSize.height)<<32|g_ownedSize.width;
-            // The game's own scale for this view (+0xb8, which its controller had brought down
+            At<uint64_t>(state,kStateFullSize)=uint64_t(g_ownedSize.height)<<32|g_ownedSize.width;
+            // The game's own scale for this view (kStateScale, +0xb8 up to the 11-04 build, which its controller had brought down
             // to 0.67 to reach 60 frames a second) stays at 1: the size is chosen here, and
             // with the two at odds the far view's grass came out in blocks (2026-11-10).
-            At<float>(state,0xb8)=1.f;At<float>(state,0xbc)=0.f;
+            At<float>(state,kStateScale)=1.f;At<float>(state,kStateScale+4)=0.f;
             g_renderScale(state,1.f);
-            At<uint64_t>(state,0xac)=most;
+            At<uint64_t>(state,kStateFullSize)=most;
             return;
         }
     }
@@ -766,7 +772,7 @@ struct GoneTree {uint8_t* scene;void* tree;};
 GoneTree* g_goneTree{};
 void RestoreGoneTree() {
     if(g_goneTree&&g_goneTree->scene&&g_goneTree->tree){
-        if(g_target->view&&At<uint8_t*>(g_target->view,0x98)==g_goneTree->scene&&!At<void*>(g_goneTree->scene,0xa80))
+        if(g_target->view&&At<uint8_t*>(g_target->view,kViewModels)==g_goneTree->scene&&!At<void*>(g_goneTree->scene,0xa80))
             At<void*>(g_goneTree->scene,0xa80)=g_goneTree->tree;
         *g_goneTree={};
     }
@@ -775,7 +781,7 @@ void UpdateGoneTree() {
     if(!g_goneTree||!g_target->view)return;
     static uint64_t checked=0;static bool on=false;
     if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;on=GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\tree.gone")!=INVALID_FILE_ATTRIBUTES;}
-    auto* scene=At<uint8_t*>(g_target->view,0x98);
+    auto* scene=At<uint8_t*>(g_target->view,kViewModels);
     if(on&&scene&&!g_goneTree->tree&&At<void*>(scene,0xa80)){
         g_goneTree->scene=scene;g_goneTree->tree=At<void*>(scene,0xa80);
         At<void*>(scene,0xa80)=nullptr;
@@ -1035,7 +1041,7 @@ void CreateOwnedViewBody(void* scene) {
     auto* root=At<uint8_t*>(scene,0);
     auto capacity=At<uint64_t>(root,0x16a08+24)*At<uint64_t>(root,0x16a08+64);
     if(At<uint64_t>(root,0x16a08+88)>=capacity) {g_target->error=0x10005;return;}
-    alignas(16) uint8_t description[0xc4]{},result[16]{};
+    alignas(16) uint8_t description[kViewDescriptionSize]{},result[16]{};
     std::memcpy(description,g_world->creation,sizeof(description));
     // WaterBrickTree creates TWO extra task queues when this world's water
     // system is present (1024c0 -> 1f99e0). Budget only the terrain brick tree
@@ -1267,12 +1273,12 @@ void ProcessTargetRequest(void* scene,uint32_t action) {
         }
         else if(action==10&&g_target->view&&g_world->worldBound&&!g_world->ownedBound) {
             if(!QueueCapacity(scene,1)) return;
-            g_worldBind(At<void*>(g_target->view,0x98),g_world->binding);
+            g_worldBind(At<void*>(g_target->view,kViewModels),g_world->binding);
             g_world->ownedBound=1;
             greeneye::Host()->log("Town Portal: world attached to native-owned camera");
         }
         else if((action==11||action==12)&&g_target->view&&g_world->ownedBound) {
-            g_renderOnce=true;
+            g_renderOnce=true;g_explicitRender=true;
             if(action==12){
                 g_displayProbeUntil=GetTickCount64()+600000;g_probePoseValid=false; // ten minutes
                 // Development-only A/B switch, read once per explicit MCP probe.
@@ -1444,6 +1450,21 @@ struct Stopwatch {
         if(micro>g_slowest[part])g_slowest[part]=micro;
     }
 };
+// The player's own terrain mesher (world view state +0x978): mesh ready +0xc42c, worker busy
+// +0x368 (FUN_1401e8d50 / FUN_1401ea6e0, unchanged on the 12-03 hotfix). Plain byte reads, no
+// lock (a lock taken here leaked once, 2026-12-03). True once it has not been mesh-ready for
+// kMeshWaitValveMs while its worker is idle (a busy worker would make a view release wait).
+constexpr uint64_t kIdleBeforeValveMs=2000,kMeshWaitValveMs=4000;
+uint64_t g_playerMeshWaitSince{};
+bool PlayerMeshingStuck(uint64_t now) {
+    auto* state=WorldState();
+    auto* mesher=state?At<uint8_t*>(state,0x978):nullptr;
+    auto* own=g_target&&g_target->view?At<uint8_t*>(At<uint8_t*>(g_target->view,kViewState),0x978):nullptr;
+    if(!mesher||At<uint8_t>(mesher,0xc42c)){g_playerMeshWaitSince=0;return false;}
+    if(!g_playerMeshWaitSince){g_playerMeshWaitSince=now;return false;}
+    if(now-g_playerMeshWaitSince<kMeshWaitValveMs)return false;
+    return !(own&&At<uint8_t>(own,0x368));
+}
 void LiveLifecycle(void* scene) {
     static uint64_t stepAt=0;
     const uint64_t now=GetTickCount64();
@@ -1470,10 +1491,10 @@ void LiveLifecycle(void* scene) {
                           g_slowest[0]/1000.0,g_slowest[1]/1000.0,g_slowest[2]/1000.0,g_slowest[3]/1000.0);
             greeneye::Host()->log(line);
             {
-                auto* owned=g_target&&g_target->view?At<uint8_t*>(g_target->view,0xa0):nullptr;
+                auto* owned=g_target&&g_target->view?At<uint8_t*>(g_target->view,kViewState):nullptr;
                 auto* world=WorldState();
                 std::snprintf(line,sizeof(line),"Town Portal: frame times: under 20 ms %u, 20 to 28 ms %u, over 28 ms %u; game's frame time measure: second camera %.2f (scale %.2f), player's %.2f (scale %.2f)",
-                              quick,middle,slow,owned?At<float>(owned,0xb4):0.f,owned?At<float>(owned,0xb8):0.f,world?At<float>(world,0xb4):0.f,world?At<float>(world,0xb8):0.f);
+                              quick,middle,slow,owned?At<float>(owned,kStateFrameTime):0.f,owned?At<float>(owned,kStateScale):0.f,world?At<float>(world,kStateFrameTime):0.f,world?At<float>(world,kStateScale):0.f);
                 greeneye::Host()->log(line);
                 quick=middle=slow=0;
                 std::snprintf(line,sizeof(line),"Town Portal: effect table: wipes %llu, left out after the second camera %llu",g_tableWipes.exchange(0),g_tableWipesSkipped.exchange(0));
@@ -1483,7 +1504,7 @@ void LiveLifecycle(void* scene) {
                 for(int who=0;who<2;++who){
                     auto* view=who?(g_target?static_cast<uint8_t*>(g_target->view):nullptr):(g_world?reinterpret_cast<uint8_t*>(g_world->scene):nullptr);
                     if(!view)continue;
-                    view=At<uint8_t*>(view,0xa0); // the values are in the view's state
+                    view=At<uint8_t*>(view,kViewState); // the values are in the view's state
                     if(!view)continue;
                     int n=std::snprintf(line,sizeof(line),"Town Portal: %s view %p sampling: bias %.3f, anisotropy %.3f, samplers %x %x %x %x; +0xc0..:",who?"second camera's":"player's",static_cast<void*>(view),
                                         At<float>(view,0xdc),At<float>(view,0xe0),At<uint32_t>(view,0xe4),At<uint32_t>(view,0xe8),At<uint32_t>(view,0xec),At<uint32_t>(view,0xf0));
@@ -1514,7 +1535,7 @@ void LiveLifecycle(void* scene) {
                 // Dev: every small number in the player's model scene and its systems, a line each
                 // 5 s with the player's camera position, to tools/scene-counts.txt: what changes
                 // when the player nears the altar bowl and its flame starts?
-                if(auto* scene=g_world&&g_world->scene?At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),0x98):nullptr){
+                if(auto* scene=g_world&&g_world->scene?At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),kViewModels):nullptr){
                     static char text[24000];
                     int n=std::snprintf(text,sizeof(text),"%llu cam %.1f %.1f %.1f |",GetTickCount64(),g_playerCamera.x,g_playerCamera.y,g_playerCamera.z);
                     const auto put=[&](const char* name,uint8_t* base,size_t from,size_t to){
@@ -1552,7 +1573,7 @@ void LiveLifecycle(void* scene) {
                 for(int who=0;who<2;++who){
                     auto* state=who?owned:world;
                     auto* view=who?(g_target?static_cast<uint8_t*>(g_target->view):nullptr):reinterpret_cast<uint8_t*>(g_world->scene);
-                    auto* scene=view?At<uint8_t*>(view,0x98):nullptr;
+                    auto* scene=view?At<uint8_t*>(view,kViewModels):nullptr;
                     auto* system=scene?At<uint8_t*>(scene,0x9f8):nullptr;
                     if(scene){
                         auto* root=At<uint8_t*>(scene,0x18);
@@ -1595,7 +1616,7 @@ void LiveLifecycle(void* scene) {
         }
         else if(!g_world->ownedBound&&g_world->worldBound){
             if(!QueueCapacity(scene,1))return;
-            g_worldBind(At<void*>(g_target->view,0x98),g_world->binding);
+            g_worldBind(At<void*>(g_target->view,kViewModels),g_world->binding);
             g_world->ownedBound=1;
             greeneye::Host()->log("Town Portal: live view: second camera attached to the world");
             stepAt=now+250;
@@ -1604,6 +1625,17 @@ void LiveLifecycle(void* scene) {
     else if(g_target->view&&now>=g_displayProbeUntil&&g_liveWantTick&&now-g_liveWantTick>600000&&LiveAuto(now)){
         ReleaseOwnedView();
         greeneye::Host()->log("Town Portal: live view: second camera released (no portal on screen for 10 minutes)");
+        stepAt=now+1000;
+    }
+    else if(g_target->view&&now>=g_displayProbeUntil&&g_liveWantTick&&now-g_liveWantTick>kIdleBeforeValveMs&&PlayerMeshingStuck(now)){
+        // Safety valve (2026-12-03): an idle second camera must never hold the player's own
+        // terrain back. Its mesher only runs in its renders; left mid-way it kept the player's
+        // VoxelMeshing flag pending (loading cover up) until the 10-minute release, which
+        // cleared it within 1.3 s. Release it as soon as the player's terrain waits for meshing
+        // while no portal shows a live view; the next portal on screen makes a new one.
+        ReleaseOwnedView();
+        greeneye::Host()->log("Town Portal: live view: second camera released early (the player's own terrain was waiting for its meshes)");
+        g_playerMeshWaitSince=0;
         stepAt=now+1000;
     }
 }
@@ -1642,7 +1674,7 @@ struct Capture {
     Attachment depth[2]{},intermediate{};
     std::array<uint8_t,0x420> input{};
     std::array<uint8_t,0x28> target{};
-    std::array<uint8_t,0xf8> sceneData{};
+    std::array<uint8_t,0x100> sceneData{}; // the whole render view (0xf8 bytes up to the 11-04 build)
 } g_capture;
 
 bool MapCameraEnds(std::array<uint8_t,0x420>* out,const void* input,const PortalEndpoint& from,const PortalEndpoint& to);
@@ -1963,18 +1995,18 @@ bool Copy(Capture* out,void* scene,void* context,void* input,void* target) {
         out->thread=GetCurrentThreadId();
         out->tick=GetTickCount64();
         auto* root=At<uint8_t*>(scene,0);
-        auto* state=At<uint8_t*>(scene,0xa0);
-        out->modelScene=At<uint64_t>(scene,0x98);
+        auto* state=At<uint8_t*>(scene,kViewState);
+        out->modelScene=At<uint64_t>(scene,kViewModels);
         out->cameraState=reinterpret_cast<uint64_t>(state);
         out->sceneCapacity=At<uint64_t>(root,0x16a08+24)*At<uint64_t>(root,0x16a08+64);
         out->sceneCount=At<uint64_t>(root,0x16a08+88);
         if(state) {
-            out->renderWidth=At<uint32_t>(state,0x9c);
-            out->renderHeight=At<uint32_t>(state,0xa0);
+            out->renderWidth=At<uint32_t>(state,kStateRenderSize);
+            out->renderHeight=At<uint32_t>(state,kStateRenderSize+4);
             out->depth[0]=InspectImage(At<ImageView>(state,0x120));
             out->depth[1]=InspectImage(At<ImageView>(state,0x130));
         }
-        if(auto* intermediate=At<uint8_t*>(scene,0xe8))
+        if(auto* intermediate=At<uint8_t*>(scene,kViewResolution))
             out->intermediate=InspectImage(At<ImageView>(intermediate,8));
         return true;
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
@@ -1983,8 +2015,8 @@ terrain::Identity SceneIdentity(void* view) {
     terrain::Identity id{};
     if(!view)return id;
     id.view=reinterpret_cast<uintptr_t>(view);
-    id.models=At<uintptr_t>(view,0x98);id.camera=At<uintptr_t>(view,0xa0);
-    id.resources=At<uintptr_t>(view,0xb8);
+    id.models=At<uintptr_t>(view,kViewModels);id.camera=At<uintptr_t>(view,kViewState);
+    id.resources=At<uintptr_t>(view,kViewResources);
     if(id.models){auto* m=reinterpret_cast<void*>(id.models);id.modelView=At<uintptr_t>(m,0);id.modelCamera=At<uintptr_t>(m,0x40);}
     if(id.camera){auto* c=reinterpret_cast<void*>(id.camera);id.cameraModels=At<uintptr_t>(c,8);id.mesher=At<uintptr_t>(c,0x978);}
     if(id.mesher){auto* m=reinterpret_cast<void*>(id.mesher);id.meshModels=At<uintptr_t>(m,0x378);id.queue=At<uintptr_t>(m,0x3a0);}
@@ -2000,35 +2032,21 @@ bool CheckOwnedIsolation() {
     g_target->error=0x10007;g_renderOnce=false;g_ownedPrepared=false;g_liveUntil=0;
     return false;
 }
-// Dev: counts a terrain mesher's tree nodes (0x68 bytes each: children +0x10, their count
-// +0x18, state +0x28, level +0x48; FUN_1401e7220) by level and by state, to compare the second
-// camera's tree with the player's.
-struct TreeCount {uint32_t level[8]{},state[8]{},flag22{},flag23{},flag24{},nodes{};};
-void CountNodes(uint8_t* node,TreeCount& count,int depth) {
-    if(depth>8||count.nodes>200000)return;
-    ++count.nodes;
-    ++count.level[std::min<uint32_t>(At<uint32_t>(node,0x48),7)];
-    ++count.state[std::min<uint32_t>(At<uint32_t>(node,0x28),7)];
-    count.flag22+=At<uint8_t>(node,0x22)!=0;count.flag23+=At<uint8_t>(node,0x23)!=0;count.flag24+=At<uint8_t>(node,0x24)!=0;
-    auto* children=At<uint8_t*>(node,0x10);
-    const uint64_t n=At<uint64_t>(node,0x18);
-    if(!children||n>8)return;
-    for(uint64_t i=0;i<n;++i)CountNodes(children+i*0x68,count,depth+1);
-}
+// Dev: a terrain mesher's state, to compare the second camera's with the player's.
+// No lock and no walk of its tree. This used to take the mesher's lock (+0x338) and walk its
+// nodes at 0x68 bytes each; the 2026-12-03 hotfix made them 0x78 (flags +0x22 -> +0x2a), the walk
+// faulted, and the fault handler returned with the lock still held. The game thread could
+// still enter it again, but the mesher's worker job (FUN_1401ea6e0 at that build) waits on the
+// lock first, so +0x368 (worker busy) stayed set, FUN_1401e8d50 skipped every update and the
+// player's near terrain stayed where they logged in. Plain reads of fixed fields only.
 void DescribeTree(const char* who,uint8_t* mesher) {
     __try {
-        auto* lock=reinterpret_cast<CRITICAL_SECTION*>(mesher+0x338);
-        if(!TryEnterCriticalSection(lock))return;
-        TreeCount count{};
-        auto* roots=At<uint8_t*>(mesher,0x390);
-        const uint64_t n=At<uint64_t>(mesher,0x398);
-        if(roots&&n<=4096&&!At<uint8_t>(mesher,0x368))for(uint64_t i=0;i<n;++i)CountNodes(roots+i*0x68,count,0);
-        LeaveCriticalSection(lock);
         char line[300]{};
-        std::snprintf(line,sizeof(line),"Town Portal: %s terrain tree: %u nodes; by level %u %u %u %u %u %u %u %u; by state %u %u %u %u %u %u %u %u; flags %u %u %u",
-                      who,count.nodes,count.level[0],count.level[1],count.level[2],count.level[3],count.level[4],count.level[5],count.level[6],count.level[7],
-                      count.state[0],count.state[1],count.state[2],count.state[3],count.state[4],count.state[5],count.state[6],count.state[7],
-                      count.flag22,count.flag23,count.flag24);
+        auto* lock=reinterpret_cast<CRITICAL_SECTION*>(mesher+0x338);
+        std::snprintf(line,sizeof(line),"Town Portal: %s terrain mesher: %llu roots, worker busy %u, nodes ready %u, mesh ready %u, lock held %ld deep by thread %llu",
+                      who,static_cast<unsigned long long>(At<uint64_t>(mesher,0x398)),unsigned(At<uint8_t>(mesher,0x368)),
+                      unsigned(At<uint8_t>(mesher,0xc42b)),unsigned(At<uint8_t>(mesher,0xc42c)),
+                      lock->LockCount==-1?0L:lock->RecursionCount,static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(lock->OwningThread)));
         greeneye::Host()->log(line);
         // The settings the mesher was last updated with (FUN_1401e6760 copies 0x28 bytes to +0xc478).
         std::snprintf(line,sizeof(line),"Town Portal: %s mesher settings: %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f (%u) %u; c420 %u c424 %u c428 %u c429 %u c42a %u c42b %u c42c %u c42d %u c430 %u c434 %u",
@@ -2046,7 +2064,7 @@ void RefreshDestinationTerrain() {
     if(!g_haveModelFocus||!g_terrainRequest||(now>=g_displayProbeUntil&&now>=g_liveUntil+2000)||now-g_gameplayHudTick.load()>=250)return;
     terrain::Bounds bounds{};
     if(!terrain::DestinationBounds(g_modelFocus,bounds))return;
-    auto* state=At<void*>(g_target->view,0xa0);
+    auto* state=At<void*>(g_target->view,kViewState);
     auto* mesher=At<uint8_t*>(state,0x978);
     if(!mesher)return;
     // Dev: where each view's terrain mesher takes its detail from (its focus, floats at +0x3b0;
@@ -2132,7 +2150,7 @@ void RefreshDestinationTerrain() {
                 {   // The effect pictures (state +0x120..+0x220) as the mod's own image reader sees them.
                     // (FUN_141030c60 on these handles jumped to a null address, 2026-11-10: not for them.)
                     char fx[600]{};int m=std::snprintf(fx,sizeof(fx),"Town Portal: %s effect pictures: parity %u, frame %ux%u / %ux%u;",who?"player's":"second camera's",
-                        At<uint32_t>(st,0x850),At<uint32_t>(st,0x9c),At<uint32_t>(st,0xa0),At<uint32_t>(st,0xa4),At<uint32_t>(st,0xa8));
+                        At<uint32_t>(st,0x850),At<uint32_t>(st,kStateRenderSize),At<uint32_t>(st,kStateRenderSize+4),At<uint32_t>(st,kStateRenderSize+8),At<uint32_t>(st,kStateRenderSize+12));
                     for(int o=0x120;o<=0x220;o+=0x10){
                         const auto info=InspectImage(At<ImageView>(st,o));
                         m+=std::snprintf(fx+m,sizeof(fx)-m," +0x%x %ux%u f%u%s",o,info.width,info.height,info.format,info.valid?"":"!");
@@ -2154,7 +2172,7 @@ void RefreshDestinationTerrain() {
             }
             // Dev test: tools\state6d copies the player's view state byte +0x6d (1 there, 0 here)
             // to the second camera's, to see what it switches.
-            if(worldState&&GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\state6d")!=INVALID_FILE_ATTRIBUTES)
+            if(false&&worldState&&GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\state6d")!=INVALID_FILE_ATTRIBUTES) // dev; +0x6d unverified since 2026-12-01
                 At<uint8_t>(state,0x6d)=At<uint8_t>(worldState,0x6d);
             for(int who=0;who<2;++who){
                 auto* st=who?worldState:static_cast<uint8_t*>(state);
@@ -2212,7 +2230,7 @@ void PrepareOwned() {
         // physical texture again hides the write/read dependency from the graph.
         // The native BeginFrame uploads every scene's pending data. Updating
         // here, alongside the primary view, keeps those uploads ahead of draw.
-        g_ownedPrepared=g_sceneReady(At<void*>(g_target->view,0x98))!=0;
+        g_ownedPrepared=g_sceneReady(At<void*>(g_target->view,kViewModels))!=0;
 
     } __except(TargetFault(GetExceptionInformation())) { g_renderOnce=false; }
 }
@@ -2356,8 +2374,8 @@ bool ActorPartEligible(uint8_t* instance,bool actor=false) {
 }
 void SyncOwnedActors() {
     if(!g_actors||!g_groupCreate||!g_groupBind||!g_groupPose||!g_groupDestroy||!g_haveModelFocus)return;
-    auto* source=At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),0x98);
-    auto* owned=At<uint8_t*>(g_target->view,0x98);
+    auto* source=At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),kViewModels);
+    auto* owned=At<uint8_t*>(g_target->view,kViewModels);
     if(!source||!owned||!g_sceneReady(owned))return;
     static uint64_t checked=0;static bool disabled=false;
     const uint64_t now=GetTickCount64();
@@ -2685,6 +2703,8 @@ void SyncOwnedPlants(uint8_t* source,uint8_t* owned) {
 using EffectCreateFn=uint32_t*(*)(uint32_t* handle,void* system,const void* guid,const void* transform,const void* settings);
 using EffectDestroyFn=void(*)(void* system,uint32_t handle);
 EffectCreateFn g_effectCreate{};EffectDestroyFn g_effectDestroy{};
+using EffectSetFn=void(*)(void* system,uint32_t handle,const void* value);
+EffectSetFn g_effectPlace{},g_effectSettings{}; // the game's setters: write, compare and mark for upload
 uint8_t* EffectEntry(uint8_t* system,uint32_t handle) {
     if(!handle||(handle&0xffff)>=At<uint64_t>(system,0x58))return nullptr;
     auto* entry=At<uint8_t*>(system,0x50)+size_t(handle&0xffff)*0xc0;
@@ -2697,8 +2717,8 @@ void SyncOwnedEffects() {
     if(now<next)return;
     next=now; // every frame: effects that move (a wand's flame) follow at once
     if(now-checked>1000){checked=now;disabled=GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\effects.disabled")!=INVALID_FILE_ATTRIBUTES;}
-    auto* sourceScene=At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),0x98);
-    auto* ownedScene=At<uint8_t*>(g_target->view,0x98);
+    auto* sourceScene=At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),kViewModels);
+    auto* ownedScene=At<uint8_t*>(g_target->view,kViewModels);
     if(!sourceScene||!ownedScene)return;
     auto* source=At<uint8_t*>(sourceScene,0x950);
     auto* owned=At<uint8_t*>(ownedScene,0x950);
@@ -2767,15 +2787,11 @@ void SyncOwnedEffects() {
             // a moved effect (the flame of a wand in the hand) was not uploaded and trailed
             // behind (2026-11-10). tools/fx.memcpy (dev) writes straight as before.
             if(GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/fx.memcpy")==INVALID_FILE_ATTRIBUTES){
-                // DEV: by fixed address in the game build of 2026-11-02 (Native() only knows functions
-                // found by signature and gives null for others: a call through it jumped to address
-                // 0). Before any release these two need signatures of their own; the bytes at the
-                // two entries are checked so another build falls back to writing straight.
-                auto* exe=reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
-                static const uint8_t headPlace[8]={0x48,0x83,0xec,0x28,0x4d,0x8b,0xc8,0x4c},headSettings[8]={0x85,0xd2,0x0f,0x84,0x07,0x01,0x00,0x00};
-                if(std::memcmp(exe+0x1a50b0,headPlace,8)==0&&std::memcmp(exe+0x1a4f00,headSettings,8)==0){
-                    reinterpret_cast<void(*)(void*,uint32_t,const void*)>(exe+0x1a50b0)(owned,r.owned,original+0x18);
-                    reinterpret_cast<void(*)(void*,uint32_t,const void*)>(exe+0x1a4f00)(owned,r.owned,original+0x74);
+                // (found by signature at startup: the fixed 11-02 addresses no longer matched on 12-01, so
+                // every twin was written straight and moving effects stood still)
+                if(g_effectPlace&&g_effectSettings){
+                    g_effectPlace(owned,r.owned,original+0x18);
+                    g_effectSettings(owned,r.owned,original+0x74);
                 } else {
                     std::memcpy(twin+0x18,original+0x18,0x38);
                     std::memcpy(twin+0x74,original+0x74,0x40);
@@ -2855,7 +2871,7 @@ void SyncOwnedEffects() {
                         {   // The system's own small numbers, and its view part's (state +0x9a8).
                             char hex[4000]{};int h=std::snprintf(hex,sizeof(hex),"%s system:",who?"owned":"player");
                             for(size_t o=0;o<0x200&&h<3900;o+=8){const uint64_t v=At<uint64_t>(sys,o);if(v&&v<0x10000000)h+=std::snprintf(hex+h,sizeof(hex)-h," %zx:%llx",o,v);}
-                            auto* state=who?(g_target&&g_target->view?At<uint8_t*>(g_target->view,0xa0):nullptr):WorldState();
+                            auto* state=who?(g_target&&g_target->view?At<uint8_t*>(g_target->view,kViewState):nullptr):WorldState();
                             auto* part=state?At<uint8_t*>(state,0x9a8):nullptr;
                             h+=std::snprintf(hex+h,sizeof(hex)-h," | view part %p:",static_cast<void*>(part));
                             if(part&&!IsBadReadPtr(part,0x200))for(size_t o=0;o<0x200&&h<3900;o+=8){const uint64_t v=At<uint64_t>(part,o);if(v&&v<0x10000000)h+=std::snprintf(hex+h,sizeof(hex)-h," %zx:%llx",o,v);}
@@ -2970,8 +2986,8 @@ void SyncOwnedInstances() {
         if(g_mirrors->tick-checked>1000){checked=g_mirrors->tick;off=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/mirrors.off")!=INVALID_FILE_ATTRIBUTES;}
         if(off)return;
     }
-    auto* source=At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),0x98);
-    auto* owned=At<void*>(g_target->view,0x98);
+    auto* source=At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),kViewModels);
+    auto* owned=At<void*>(g_target->view,kViewModels);
     if(!g_sceneReady(owned))return;
     auto capacity=At<uint64_t>(source,0x1d0);
     auto* active=At<uint64_t*>(source,0x208);
@@ -3425,7 +3441,7 @@ void RememberObjects(void* scene) {
     const uint64_t now=GetTickCount64();
     if(!g_objectMemory||!g_havePlayerCamera||now<next)return;
     next=now+500;
-    auto* source=At<uint8_t*>(scene,0x98);
+    auto* source=At<uint8_t*>(scene,kViewModels);
     if(!source)return;
     const auto capacity=At<uint64_t>(source,0x1d0);
     auto* active=At<uint64_t*>(source,0x208);
@@ -3783,8 +3799,8 @@ void TickOwned(const void* description) {
     __try {
         UpdateGoneTree();
         if(!CheckOwnedIsolation())return;
-        auto* primary=At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),0x98);
-        auto* owned=At<uint8_t*>(g_target->view,0x98);
+        auto* primary=At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),kViewModels);
+        auto* owned=At<uint8_t*>(g_target->view,kViewModels);
         // The client separately updates IblResource (1100d0) after binding its
         // terrain world. Copy only the asset GUID; native code acquires/clears
         // the owned scene's handle and update tick uploads its own resources.
@@ -3914,7 +3930,7 @@ void SceneTickHook(void* scene,const void* description) {
 // the tree's pools are) and its pool's free count have not moved for a second and a half,
 // two seconds or more after the tree was first seen; or 90 s whatever they do.
 bool OwnedTreeReady() {
-    auto* scene=At<uint8_t*>(g_target->view,0x98);
+    auto* scene=At<uint8_t*>(g_target->view,kViewModels);
     auto* tree=scene?At<uint8_t*>(scene,0xa80):nullptr;
     if(!tree)return true; // no tree of its own: nothing to wait for
     const uint64_t now=GetTickCount64();
@@ -3970,7 +3986,7 @@ bool OwnedTreeReady() {
     return false;
 }
 void RenderHoldingMesher(void* result,void* context,void* input,void* target,const uint8_t* mapped,bool destination) {
-    auto* state=At<uint8_t*>(g_target->view,0xa0);
+    auto* state=At<uint8_t*>(g_target->view,kViewState);
     void* mesher=state?At<void*>(state,0x978):nullptr;
     // Dev test: tools\mesher.hidden keeps the mesher out of sight for good (bricks only).
     static uint64_t hiddenChecked=0;static bool hidden=false;
@@ -3979,7 +3995,7 @@ void RenderHoldingMesher(void* result,void* context,void* input,void* target,con
     {   // Dev test: tools\state6d sets the view state's byte +0x6d (1 in the player's view) every frame.
         static uint64_t checked=0;static bool on=false;
         if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;on=GetFileAttributesW(L"C:\Mods\Enshrouded\TownPortal\tools\state6d")!=INVALID_FILE_ATTRIBUTES;}
-        if(on&&state)At<uint8_t>(state,0x6d)=1;
+        if(false&&on&&state)At<uint8_t>(state,0x6d)=1; // dev; +0x6d unverified since 2026-12-01
     }
     {   // Dev: tools\exit-clip.disabled turns the exit clip plane off (read every second).
         static uint64_t clipChecked=0;
@@ -3992,7 +4008,7 @@ void RenderHoldingMesher(void* result,void* context,void* input,void* target,con
     // Dev test: tools\tree.hidden renders with the scene's brick tree out of sight (no bricks).
     static uint64_t treeChecked=0;static bool treeHidden=false;
     if(const uint64_t now=GetTickCount64();now-treeChecked>1000){treeChecked=now;treeHidden=GetFileAttributesW(L"C:\Mods\Enshrouded\TownPortal\tools\tree.hidden")!=INVALID_FILE_ATTRIBUTES;}
-    auto* modelScene=At<uint8_t*>(g_target->view,0x98);
+    auto* modelScene=At<uint8_t*>(g_target->view,kViewModels);
     void* tree=modelScene&&treeHidden?At<void*>(modelScene,0xa80):nullptr;
     if(tree)At<void*>(modelScene,0xa80)=nullptr;
     if(hold)At<void*>(state,0x978)=nullptr;
@@ -4019,7 +4035,7 @@ void RenderOwnedOnce(void* context,void* input) {
             // a camera cut, set once finished flags 7, 8 and 9 are all in) logged as it changes.
             static int farWas=-1,playerWas=-1;static uint64_t farAt=0,playerAt=0;
             const uint64_t now=GetTickCount64();
-            auto* farState=g_target->view?At<uint8_t*>(g_target->view,0xa0):nullptr;
+            auto* farState=g_target->view?At<uint8_t*>(g_target->view,kViewState):nullptr;
             auto* playerState=static_cast<uint8_t*>(WorldState());
             const int farReady=farState?int(At<uint8_t>(farState,0x980)):-1;
             const int playerReady=playerState?int(At<uint8_t>(playerState,0x980)):-1;
@@ -4109,7 +4125,7 @@ void RenderOwnedOnce(void* context,void* input) {
                 const float sign=projection[11]<0?-1.f:1.f;
                 const float tanY=std::fabs(projection[5])>1e-4f?1.f/std::fabs(projection[5]):0.f;
                 const float aspect=std::fabs(projection[0])>1e-4f?std::fabs(projection[5]/projection[0]):1.f;
-                g_ownedSize.mainDensity=tanY>0.01f?float(At<uint32_t>(world,0xb0))/(2.f*tanY):0.f;
+                g_ownedSize.mainDensity=tanY>0.01f?float(At<uint32_t>(world,kStateFullSize+4))/(2.f*tanY):0.f;
                 AimAtExit(pose.data(),{view[0],view[4],view[8]},{view[1],view[5],view[9]},
                           {view[2]*sign,view[6]*sign,view[10]*sign},tanY,aspect,from,to);
             }
@@ -4152,6 +4168,18 @@ void RenderOwnedOnce(void* context,void* input) {
             std::memcpy(mapped+0x38,g_destinationPose.data(),g_destinationPose.size());
             mapped[0]=0;destination=true;
         }
+        // A render armed while the live view was on (scene tick) can run after it lapsed (the
+        // portal left the screen, e.g. on a teleport): it would then draw from the player's own
+        // camera pose. 2026-12-03 10:46:47 that one frame moved the second camera's terrain
+        // mesher and brick tree onto the player's arrival spot, where it stayed half-way through
+        // its meshing (its update only runs in these renders), and the player's own terrain
+        // never finished meshing (loading cover up for 10 minutes, until the second camera was
+        // released). Only an explicit MCP probe renders from the player's pose.
+        if(!destination&&!g_explicitRender.exchange(false)&&GetTickCount64()>=g_displayProbeUntil){
+            static uint64_t toldAt=0;
+            if(const uint64_t t=GetTickCount64();t-toldAt>10000){toldAt=t;greeneye::Host()->log("Town Portal: live view: a second camera frame with no portal end skipped (it would stand at the player's camera)");}
+            return;
+        }
         if(g_forceCameraCut){mapped[0]=1;g_forceCameraCut=false;}
         FixedPos focus{};std::memcpy(&focus,mapped+0x38,sizeof(focus));
         ToFloat(focus,g_modelFocus.x,g_modelFocus.y,g_modelFocus.z);g_haveModelFocus=math::Finite(g_modelFocus);
@@ -4192,7 +4220,7 @@ void RenderOwnedOnce(void* context,void* input) {
         }
         if(destination&&!g_liveView.ready&&g_liveView.since&&
            ((g_ownedRenderFlags&0x7ff)==0x7ff||GetTickCount64()-g_liveView.since>4000)&&
-           g_treeSeen==At<uint8_t*>(At<uint8_t*>(g_target->view,0x98),0xa80)&&
+           g_treeSeen==At<uint8_t*>(At<uint8_t*>(g_target->view,kViewModels),0xa80)&&
            (!g_treeSeen||(g_treeReadyAt&&(GetTickCount64()-g_treeReadyAt>6000||(finishedRun>=20&&GetTickCount64()-g_treeReadyAt>1000))))){
             g_liveView.ready=true;
             greeneye::Host()->log("Town Portal: live view: the far end is ready; the portal shows it live");
@@ -4295,7 +4323,7 @@ constexpr float kSnapshotPitch=-0.14f; // radians, about 8 degrees down
 constexpr float kSnapshotFov=1.92f;    // 110 degrees
 bool SnapshotPose(const void* input,SnapshotRequest& r) {
     __try {
-        auto* state=At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),0xa0);
+        auto* state=At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),kViewState);
         const float* view=&At<float>(state,0x1000);
         const float* projection=&At<float>(state,0x10c0);
         // Forward: the world direction along which clip w grows.
@@ -4707,7 +4735,7 @@ void RefreshLivePlacement() {
     const uint64_t now=GetTickCount64();
     if(now-checked>1000){checked=now;off=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/live.norefresh")!=INVALID_FILE_ATTRIBUTES;}
     if(off||now-std::min(now,l->snapshot.tick)>200)return;
-    auto* state=At<uint8_t*>(g_target->view,0xa0);
+    auto* state=At<uint8_t*>(g_target->view,kViewState);
     if(!state||!At<uint8_t>(state,0x1110))return;
     const float* view=&At<float>(state,0x1000);
     float steady[16];std::memcpy(steady,&At<float>(state,0x10c0),sizeof(steady));
@@ -5274,7 +5302,7 @@ void FarPortalEarly(void* scope,uint8_t* state) {
 void RunPendingFar(void* scope) {
     PendingFar pending=g_pendingFar;
     g_pendingFar.has=false;
-    if(!pending.has||!g_target||!g_target->view||g_target->error||At<uint8_t*>(g_target->view,0xa0)!=pending.state||!pending.view)return;
+    if(!pending.has||!g_target||!g_target->view||g_target->error||At<uint8_t*>(g_target->view,kViewState)!=pending.state||!pending.view)return;
     g_liveNow=pending.view;
     g_givenDepth=&pending.depth;g_givenColor=&pending.color;g_givenInvExposure=pending.invExposure;
     OwnedPortalDrawGuard(scope,pending.state,nullptr);
@@ -5414,7 +5442,7 @@ void** VfxFogSlot(uint8_t* state) {
     greeneye::Lease lease;
     static uint64_t checked=0;static bool keep=false;
     if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;keep=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/fxfog.on")!=INVALID_FILE_ATTRIBUTES;}
-    if(lease&&!keep&&state&&g_ownedAspectNow>0&&g_target&&g_target->view&&At<uint8_t*>(g_target->view,0xa0)==state)return &At<void*>(state,0xb40);
+    if(lease&&!keep&&state&&g_ownedAspectNow>0&&g_target&&g_target->view&&At<uint8_t*>(g_target->view,kViewState)==state)return &At<void*>(state,0xb40);
     return nullptr;
 }
 // The portal's depth in the half-size depth (view state +0x220) the game's half-size effects
@@ -5599,7 +5627,7 @@ void* UpscaleHook(void* scope,uint8_t* upscalers,uint8_t* inputs) {
         bool owned=false;
         {
             std::lock_guard lock(g_lock);
-            owned=(g_liveNow->armed||g_farShot.captureNow)&&g_target->view&&upscalers-0xf38==At<uint8_t*>(g_target->view,0xa0);
+            owned=(g_liveNow->armed||g_farShot.captureNow)&&g_target->view&&upscalers-0xf38==At<uint8_t*>(g_target->view,kViewState);
         }
         if(owned){
             const ImageView sceneColor=At<ImageView>(inputs,0x10);
@@ -5799,6 +5827,23 @@ void AttachmentJson(const Attachment& a,char* out,size_t capacity) {
         static_cast<unsigned long long>(a.image.id),a.width,a.height,a.format,a.usage);
 }
 }
+namespace {
+// A scene probe function or call site from the layout table (portal_probe_table.h, layout_table.cpp); null when it or
+// another value its feature needs was not found in this build.
+uint8_t* ProbeAt(int index) {
+    using tp_layout::T;
+#define PORTAL_PROBE_FEATURE(name, signature, features) features,
+    static const char* const kFeatures[] = {PORTAL_PROBE_TABLE(PORTAL_PROBE_FEATURE)};
+#undef PORTAL_PROBE_FEATURE
+    if (index < 0 || index >= tp_layout::kProbeCount) return nullptr;
+    const char* f = kFeatures[index];
+    const bool on = !std::strcmp(f, "live") ? T.live : !std::strcmp(f, "liveEffects") ? T.liveEffects
+                  : !std::strcmp(f, "liveActors") ? T.liveActors : !std::strcmp(f, "liveMemory") ? T.liveMemory
+                  : !std::strcmp(f, "liveDetail") ? T.liveDetail : !std::strcmp(f, "inFrame") ? T.inFrame
+                  : !std::strcmp(f, "hide") ? T.hide : !std::strcmp(f, "dev") ? T.dev : false;
+    return on ? T.probe[index] : nullptr;
+}
+}
 bool Init(const GreeneyeHost* host) {
     // Layout probes must fail closed when the game's layout may have moved: every native function
     // and every layout guard has to match (portal_natives.h), on any build.
@@ -5836,123 +5881,124 @@ bool Init(const GreeneyeHost* host) {
     // 14 bytes from the function's first byte (40 53: the push has a prefix): a push, a stack step, a
     // load and a stack address; no relative operands. (A signature starting at the 53 put the hook
     // one byte in and broke the call's alignment argument, 2026-11-10.)
-    if(auto* strict=host->find("40 53 48 83 EC 40 48 8B 01 4C 8D 54 24 30 4D 8B D8 66 C7 44 24 30 03 02 48 8B 58 08 41 0F B6 01",nullptr))
+    // An effect's place and settings setters (FUN_1401a50b0 / _1a4f00 in the 11-02 build, 1a7460 / 1a72b0 on 12-01):
+    // found here, not by fixed address; without them a twin's moves were not uploaded and it stood still (a fireball
+    // in the far view, 2026-12-02).
+    g_effectPlace=reinterpret_cast<EffectSetFn>(ProbeAt(tp_layout::kProbe_effectPlace));
+    g_effectSettings=reinterpret_cast<EffectSetFn>(ProbeAt(tp_layout::kProbe_effectSettings));
+    host->log(g_effectPlace&&g_effectSettings?"Town Portal: live view: effect place and settings setters found"
+                                             :"Town Portal: live view: effect setters not found; far effects that move may lag");
+    if(auto* strict=ProbeAt(tp_layout::kProbe_strictAlloc))
         g_strictAlloc=reinterpret_cast<StrictAllocFn>(host->hook(strict,reinterpret_cast<void*>(StrictAllocHook),14,nullptr,0));
     host->log(g_strictAlloc?"Town Portal: render memory requests that do not fit are given general memory":"Town Portal: render memory call not found");
     // 15 bytes: four stack saves; no relative operands.
-    if(auto* pool=host->find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 20 4C 89 44 24 18 57 41 56 41 57 48 83 EC 60 48 8D A9 F8 00 00 00 48 8B F9 48",nullptr))
+    if(auto* pool=ProbeAt(tp_layout::kProbe_poolAlloc))
         g_poolAlloc=reinterpret_cast<PoolAllocFn>(host->hook(pool,reinterpret_cast<void*>(PoolAllocHook),15,nullptr,0));
     host->log(g_poolAlloc?"Town Portal: render memory: every request that does not fit is given general memory":"Town Portal: render memory allocate not found");
-    if(auto* site=host->find("4C 8B C8 C7 44 24 20 FF FF FF FF 45 33 C0 48 8D 55 60 49 8B CC E8 ?? ?? ?? ??",nullptr))
+    if(auto* site=ProbeAt(tp_layout::kProbe_tableFill))
         g_tableFill=reinterpret_cast<TableFillFn>(host->redirectCall(site+21,reinterpret_cast<void*>(TableFillHook)));
     host->log(g_tableFill?"Town Portal: live view: effects keep their frame-to-frame table in the far view":"Town Portal: live view: effect table wipe not found");
     g_fxPrivate=static_cast<FxPrivate*>(host->keep("portal-fx-private-v1",sizeof(FxPrivate)));
     // 13 bytes: eight pushes; no relative operands. Client exe only (the dedicated server has
     // its own start-up and does not render).
-    if(auto* tasks=host->find("40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 C8 FB FF FF 48 81 EC 38 05 00 00",nullptr))
+    if(auto* tasks=ProbeAt(tp_layout::kProbe_taskSystem))
         g_taskSystemCreate=reinterpret_cast<TaskSystemCreateFn>(host->hook(tasks,reinterpret_cast<void*>(TaskSystemCreateHook),13,nullptr,0));
     host->log(g_taskSystemCreate?"Town Portal: task system create taken (more task queues from the next game start)":"Town Portal: task system create not found");
     LiveViewSetting(); // town-portal.ini's LiveView brought up to date (Auto) and logged at start
     // 17 bytes: a stack save and eight pushes; no relative operands.
-    if(auto* atlas=host->find("48 89 4C 24 08 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E1 48 81 EC 98 00 00 00 48 8B 02",nullptr))
+    if(auto* atlas=ProbeAt(tp_layout::kProbe_fogAtlas))
         g_fogAtlas=reinterpret_cast<FogAtlasFn>(host->hook(atlas,reinterpret_cast<void*>(FogAtlasHook),17,nullptr,0));
     host->log(g_fogAtlas?"Town Portal: fog tile pool create taken (larger pool from the next game start)":"Town Portal: fog tile pool create not found");
-    if(auto* found=host->find("48 8B D1 48 8D 8D F0 84 00 00 88 85 B1 0C 00 00 E8 ?? ?? ?? ??",nullptr))
+    if(auto* found=ProbeAt(tp_layout::kProbe_glowPre))
         g_glowPre=reinterpret_cast<GlowPreFn>(host->redirectCall(found+16,reinterpret_cast<void*>(EarlyColourHook)));
     g_glowPreSeen=g_glowPre;
     {
-        static const char* sites[3]={"8D F0 84 00 00 0F 11 8D 60 5B 00 00 E8 ?? ?? ?? ??","85 10 69 00 00 0F 11 8D D0 68 00 00 E8 ?? ?? ?? ??","11 8D B0 4D 00 00 48 8B D3 48 8D 8D F0 84 00 00 E8 ?? ?? ?? ??"};
+        // The three effect pass calls (portal_probe_table.h: vfx0..vfx2), at their pattern offsets.
         static const int at[3]={12,12,16};
         void* hooks[3]={reinterpret_cast<void*>(VfxPassHook0),reinterpret_cast<void*>(VfxPassHook1),reinterpret_cast<void*>(VfxPassHook2)};
         int taken=0;
-        for(int i=0;i<3;++i)if(auto* found=host->find(sites[i],nullptr)){
+        for(int i=0;i<3;++i)if(auto* found=ProbeAt(tp_layout::kProbe_vfx0+i)){
             g_vfxPass[i]=reinterpret_cast<VfxPassFn>(host->redirectCall(found+at[i],hooks[i]));
             if(g_vfxPass[i])++taken;
         }
         g_vfxPassAll=taken==3;
-        if(auto* found=host->find("0F 10 8B 20 02 00 00 0F 11 8D 10 57 00 00 48 8B 90 70 6B 01 00 E8 ?? ?? ?? ??",nullptr))
+        if(auto* found=ProbeAt(tp_layout::kProbe_preWater))
             g_preWater=reinterpret_cast<PreWaterFn>(host->redirectCall(found+21,reinterpret_cast<void*>(PreWaterHook)));
         host->log(g_preWater?"Town Portal: portals are drawn before the game's water":"Town Portal: pre-water call not found");
-        if(auto* found=host->find("48 8B 93 48 0B 00 00 4C 8D 85 80 2A 00 00 48 8D 8D F0 84 00 00 E8 ?? ?? ?? ??",nullptr))
+        if(auto* found=ProbeAt(tp_layout::kProbe_waterRaster))
             g_waterRaster=reinterpret_cast<PreWaterFn>(host->redirectCall(found+21,reinterpret_cast<void*>(WaterRasterHook)));
         host->log(g_waterRaster?"Town Portal: portal depth goes in before the game's water":"Town Portal: water raster call not found");
         char line[120]{};std::snprintf(line,sizeof(line),"Town Portal: effect pass calls taken: %d of 3",taken);host->log(line);
     }
     host->log(g_glowPre?"Town Portal: glow pre-pass call taken (portals drawn before it)":"Town Portal: glow pre-pass call not found; portals are drawn at the upscaler");
-    if(auto* site=host->find("85 F0 84 00 00 F3 0F 11 85 7C 35 00 00 48 83 C1 08 48 8B 90 A8 09 00 00 E8 ?? ?? ?? ??",nullptr))
+    if(auto* site=ProbeAt(tp_layout::kProbe_effectTick))
         g_effectTick=reinterpret_cast<EffectTickFn>(host->redirectCall(site+24,reinterpret_cast<void*>(EffectTickHook)));
     host->log(g_effectTick?"Town Portal: live view: the far view's effect tick is taken":"Town Portal: live view: effect tick call not found");
     // 16 bytes: a stack copy, a stack step, a load and a clear; no relative operands.
-    if(auto* solver=host->find("48 8B C4 48 81 EC 98 00 00 00 48 8B 11 45 33 C9 44 89 4A 6C 44 39 4A 10",nullptr))
+    if(auto* solver=ProbeAt(tp_layout::kProbe_mipSolver))
         g_mipSolver=reinterpret_cast<MipSolverFn>(host->hook(solver,reinterpret_cast<void*>(FarMipsHook),16,nullptr,0));
     host->log(g_mipSolver?"Town Portal: live view: the far side's textures are asked for at full detail":"Town Portal: live view: texture solver not found; far textures keep the game's detail");
     g_depthPass=static_cast<DepthPassState*>(host->keep("portal-depth-pass-v1",sizeof(DepthPassState)));
-    g_depthBegin=reinterpret_cast<DepthBeginFn>(host->find("48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 48 8D AC 24 ?? ?? ?? ?? 48 81 EC B0 01 00 00 49 8B D8 4C 89 4C 24 30 48 8B FA 48 8B F1 33 D2 48 8D 4C 24 38 41 B8 18 01 00 00 E8",nullptr));
+    g_depthBegin=reinterpret_cast<DepthBeginFn>(ProbeAt(tp_layout::kProbe_depthBegin));
     g_motion=static_cast<MotionState*>(host->keep("portal-motion-pass-v1",sizeof(MotionState)));
     if(!g_motion)return false;
     g_snapshotScratch=static_cast<SnapshotScratch*>(host->keep("portal-snapshot-scratch-v1",sizeof(SnapshotScratch)));
     g_liveSecond=static_cast<SnapshotScratch*>(host->keep("portal-live-second-v1",sizeof(SnapshotScratch)));
     if(!g_snapshotScratch)return false;
-    g_world=static_cast<WorldTemplate*>(host->keep("portal-owned-world-v1",sizeof(WorldTemplate)));
+    g_world=static_cast<WorldTemplate*>(host->keep("portal-owned-world-v2",sizeof(WorldTemplate)));
     g_mirrors=static_cast<MirrorState*>(host->keep("portal-owned-instances-v3",sizeof(MirrorState)));
     g_objectMemory=static_cast<ObjectMemory*>(host->keep("portal-object-memory-v2",sizeof(ObjectMemory)));
-    g_instanceCreate=reinterpret_cast<InstanceCreateFn>(host->find(signatures::instanceCreate,nullptr));
-    g_instanceRemove=reinterpret_cast<InstanceRemoveFn>(host->find(signatures::instanceRemove,nullptr));
-    g_instanceTransform=reinterpret_cast<InstanceTransformFn>(host->find(signatures::instanceTransform,nullptr));
+    g_instanceCreate=reinterpret_cast<InstanceCreateFn>(ProbeAt(tp_layout::kProbe_instanceCreate));
+    g_instanceRemove=reinterpret_cast<InstanceRemoveFn>(ProbeAt(tp_layout::kProbe_instanceRemove));
+    g_instanceTransform=reinterpret_cast<InstanceTransformFn>(ProbeAt(tp_layout::kProbe_instanceTransform));
     // Optional (animated things in the live view): the skeleton group calls, build of 2026-11-02.
-    g_plantZones=reinterpret_cast<ZonesFn>(host->find("48 8B 89 90 0A 00 00 48 85 C9 0F 85 ?? ?? ?? ?? C3",nullptr));
-    g_instanceFlag=reinterpret_cast<InstanceFlagFn>(host->find("48 89 5C 24 08 57 48 83 EC 20 41 0F B6 F8 48 8B D9 41 B0 01 E8 ?? ?? ?? ?? 48 85 C0 74 15 41 B0 02 40 88 B8 3C 01 00 00",nullptr));
-    if(g_instanceFlag){
-        auto* code=reinterpret_cast<uint8_t*>(g_instanceFlag);
-        // mov rdx,rax; mov rcx,rbx; call
-        if(code[0x28]==0x48&&code[0x29]==0x8b&&code[0x2a]==0xd0&&code[0x2b]==0x48&&code[0x2c]==0x8b&&code[0x2d]==0xcb&&code[0x2e]==0xe8){
-            int32_t rel=0;std::memcpy(&rel,code+0x2f,4);
-            g_instanceMark=reinterpret_cast<InstanceMarkFn>(code+0x33+rel);
-        }
-    }
+    g_plantZones=reinterpret_cast<ZonesFn>(ProbeAt(tp_layout::kProbe_plantZones));
+    g_instanceFlag=reinterpret_cast<InstanceFlagFn>(ProbeAt(tp_layout::kProbe_instanceFlag));
+    // Its call at +0x2e (mov rdx,rax; mov rcx,rbx; call), checked by the layout table.
+    if(g_instanceFlag)g_instanceMark=reinterpret_cast<InstanceMarkFn>(tp_layout::T.instanceMark);
     // Optional (the second camera's frame size follows the opening): the game's dynamic resolution call.
     // 14 bytes: two stack saves and three pushes, no relative operands.
-    if(auto* entry=host->find("48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 81 EC 80 00 00 00 48 8B 41 08 0F 57 C0 48 8B 99 AC 00 00 00 48 8B E9 0F 29 74 24 70 0F 28 F1",nullptr))
+    if(auto* entry=ProbeAt(tp_layout::kProbe_renderScale))
         g_renderScale=reinterpret_cast<RenderScaleFn>(host->hook(entry,reinterpret_cast<void*>(RenderScaleHook),14,nullptr,0));
     host->log(g_renderScale?"Town Portal: live view: frame size follows the opening":"Town Portal: live view: render size call not found; the second camera keeps its full frame");
     g_actors=static_cast<ActorState*>(host->keep("portal-owned-actors-v2",sizeof(ActorState)));
     // Optional (effects in the live view): the effect system's start and stop, build of 2026-11-02.
     g_effects=static_cast<EffectState*>(host->keep("portal-owned-effects-v2",sizeof(EffectState)));
-    g_effectCreate=reinterpret_cast<EffectCreateFn>(host->find("48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 48 8B 6A 08 48 8B FA 48 8B 52 28 49 8B F1 4D 8B D8 4C 8B F1 48 85 D2",nullptr));
-    g_effectDestroy=reinterpret_cast<EffectDestroyFn>(host->find("85 D2 0F 84 ?? ?? ?? ?? 48 8B C4 56 57 48 81 EC E8 00 00 00 48 8B 71 08 48 8B F9 0F B7 CA 48 3B 4F 58 0F 83 ?? ?? ?? ?? 48 89 58 08",nullptr));
+    g_effectCreate=reinterpret_cast<EffectCreateFn>(ProbeAt(tp_layout::kProbe_effectCreate));
+    g_effectDestroy=reinterpret_cast<EffectDestroyFn>(ProbeAt(tp_layout::kProbe_effectDestroy));
     host->log(g_effects&&g_effectCreate&&g_effectDestroy?"Town Portal: live view: effects are twinned":"Town Portal: live view: effect calls not found; no effects in the far view");
-    g_groupCreate=reinterpret_cast<GroupCreateFn>(host->find("40 55 53 56 41 57 48 8D 6C 24 C1 48 81 EC 88 00 00 00 48 8B 42 08 33 DB 48 0B 02 4C 8B FA 48 8B F1 48 89 5D D7 48 89 5D",nullptr));
-    g_groupBind=reinterpret_cast<GroupBindFn>(host->find("48 89 5C 24 18 48 89 6C 24 20 56 41 54 41 57 48 83 EC 20 45 33 E4 41 8B D8 4C 8B FA 48 8B F1 41 8B EC 45 85 C0 74 74 48",nullptr));
-    g_groupPose=reinterpret_cast<GroupPoseFn>(host->find("85 D2 0F 84 ?? ?? ?? ?? 48 89 74 24 20 41 56 48 83 EC 30 48 8B F1 44 0F B7 CA 48 8B 89 E8 03 00 00 45 8B D1 49 D3 EA 4D",nullptr));
-    g_groupDestroy=reinterpret_cast<GroupDestroyFn>(host->find("85 D2 0F 84 ?? ?? ?? ?? 48 89 5C 24 20 57 48 83 EC 20 48 8B F9 8B DA 48 8B 89 E8 03 00 00 0F B7 D3 44 8B C2 49 D3 E8 48",nullptr));
+    g_groupCreate=reinterpret_cast<GroupCreateFn>(ProbeAt(tp_layout::kProbe_groupCreate));
+    g_groupBind=reinterpret_cast<GroupBindFn>(ProbeAt(tp_layout::kProbe_groupBind));
+    g_groupPose=reinterpret_cast<GroupPoseFn>(ProbeAt(tp_layout::kProbe_groupPose));
+    g_groupDestroy=reinterpret_cast<GroupDestroyFn>(ProbeAt(tp_layout::kProbe_groupDestroy));
     host->log(g_actors&&g_groupCreate&&g_groupBind&&g_groupPose&&g_groupDestroy?"Town Portal: live view: animated things are mirrored":"Town Portal: live view: skeleton group calls not found; no animated things");
     if(!g_mirrors||!g_instanceCreate||!g_instanceRemove||!g_instanceTransform)return false;
     g_nativeThreads=static_cast<NativeThreads*>(host->keep("portal-native-threads-v1",sizeof(NativeThreads)));
-    g_scope=reinterpret_cast<ScopeFn>(host->find(signatures::scope,nullptr));
-    g_plan=reinterpret_cast<PlanFn>(host->find(signatures::plan,nullptr));
-    g_image=reinterpret_cast<ImageFn>(host->find(signatures::image,nullptr));
-    g_commit=reinterpret_cast<CommitFn>(host->find(signatures::commit,nullptr));
-    g_end=reinterpret_cast<EndFn>(host->find(signatures::end,nullptr));
-    g_release=reinterpret_cast<ReleaseFn>(host->find(signatures::release,nullptr));
-    g_dimensions=reinterpret_cast<DimensionsFn>(host->find(signatures::dimensions,nullptr));
-    g_sceneReady=reinterpret_cast<ReadyFn>(host->find(signatures::sceneReady,nullptr));
-    g_sceneIbl=reinterpret_cast<BindFn>(host->find(signatures::sceneIbl,nullptr));
+    g_scope=reinterpret_cast<ScopeFn>(ProbeAt(tp_layout::kProbe_scope));
+    g_plan=reinterpret_cast<PlanFn>(ProbeAt(tp_layout::kProbe_plan));
+    g_image=reinterpret_cast<ImageFn>(ProbeAt(tp_layout::kProbe_image));
+    g_commit=reinterpret_cast<CommitFn>(ProbeAt(tp_layout::kProbe_commit));
+    g_end=reinterpret_cast<EndFn>(ProbeAt(tp_layout::kProbe_end));
+    g_release=reinterpret_cast<ReleaseFn>(ProbeAt(tp_layout::kProbe_release));
+    g_dimensions=reinterpret_cast<DimensionsFn>(ProbeAt(tp_layout::kProbe_dimensions));
+    g_sceneReady=reinterpret_cast<ReadyFn>(ProbeAt(tp_layout::kProbe_sceneReady));
+    g_sceneIbl=reinterpret_cast<BindFn>(ProbeAt(tp_layout::kProbe_sceneIbl));
     if(reinterpret_cast<void*>(g_sceneIbl)!=natives::At(0x1122c0))return false;
-    g_terrainRequest=reinterpret_cast<TerrainRequestFn>(host->find(signatures::terrainRequest,nullptr));
+    g_terrainRequest=reinterpret_cast<TerrainRequestFn>(ProbeAt(tp_layout::kProbe_terrainRequest));
     if(reinterpret_cast<void*>(g_terrainRequest)!=natives::At(0x10c3580))return false;
     if(!g_target||!g_scope||!g_plan||!g_image||!g_commit||!g_end||!g_release||!g_dimensions) {
         host->log("Town Portal: independent target signatures unavailable");
         g_target=nullptr;
     }
     if(!g_world||!g_target||!g_sceneReady||!g_nativeThreads) return false;
-    auto* rootEntry=host->find(signatures::rootCreate,nullptr);
-    auto* createEntry=host->find(signatures::viewCreate,nullptr);
-    auto* bindEntry=host->find(signatures::worldBind,nullptr);
-    auto* destroyEntry=host->find(signatures::viewDestroy,nullptr);
-    auto* tickEntry=host->find(signatures::sceneTick,nullptr);
-    auto* projectionEntry=host->find(signatures::projectionDescriptor,nullptr);
-    auto* projectionMatrixEntry=host->find(signatures::projectionMatrix,nullptr);
-    auto* stateEntry=host->find(signatures::stateCreate,nullptr);
+    auto* rootEntry=ProbeAt(tp_layout::kProbe_rootCreate);
+    auto* createEntry=ProbeAt(tp_layout::kProbe_viewCreate);
+    auto* bindEntry=ProbeAt(tp_layout::kProbe_worldBind);
+    auto* destroyEntry=ProbeAt(tp_layout::kProbe_viewDestroy);
+    auto* tickEntry=ProbeAt(tp_layout::kProbe_sceneTick);
+    auto* projectionEntry=ProbeAt(tp_layout::kProbe_projectionDescriptor);
+    auto* projectionMatrixEntry=ProbeAt(tp_layout::kProbe_projectionMatrix);
+    auto* stateEntry=ProbeAt(tp_layout::kProbe_stateCreate);
     if(!stateEntry)return false;
     // 15 bytes: three non-relative stack saves, verified against build 1273043.
     g_stateCreate=reinterpret_cast<StateCreateFn>(host->hook(stateEntry,reinterpret_cast<void*>(StateCreateHook),15,nullptr,0));
@@ -5962,7 +6008,7 @@ bool Init(const GreeneyeHost* host) {
     // second camera shows the player's tree, as before.
     g_treeAllocator=static_cast<TreeAllocatorKeep*>(host->keep("portal-tree-allocator-v1",sizeof(TreeAllocatorKeep)));
     g_goneTree=static_cast<GoneTree*>(host->keep("portal-gone-tree-v1",sizeof(GoneTree)));
-    if(auto* create=host->find("48 89 54 24 10 55 53 56 41 57 48 8D 6C 24 C1 48 81 EC B8 00 00 00 48 8B 01 4C 8B FA 41 B1 08",nullptr);create&&g_treeAllocator){
+    if(auto* create=ProbeAt(tp_layout::kProbe_brickTreeCreate);create&&g_treeAllocator){
         g_brickTreeCreate=reinterpret_cast<BrickTreeCreateFn>(host->hook(create,reinterpret_cast<void*>(BrickTreeCreateHook),15,nullptr,0));
         host->log(g_brickTreeCreate?"Town Portal: live view: the second camera gets a brick tree of its own":"Town Portal: live view: brick tree hook not placed");
     } else host->log("Town Portal: live view: brick tree creation not found; the second camera shares the player's");
@@ -5970,7 +6016,7 @@ bool Init(const GreeneyeHost* host) {
     // Dev only, by address (build of 2026-11-02): 15 bytes, two stack saves, a push and a
     // stack adjust, checked against the exe.
     {
-        auto* entry=host->find("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B 51 78 48 8B F9 48 85 D2 74 09 48 8B 49 70 E8",nullptr);
+        auto* entry=ProbeAt(tp_layout::kProbe_brickTreeDestroy);
         if(entry)g_brickTreeDestroy=reinterpret_cast<BrickTreeDestroyFn>(host->hook(entry,reinterpret_cast<void*>(BrickTreeDestroyHook),15,nullptr,0));
         if(!g_brickTreeDestroy)g_brickTreeDestroy=reinterpret_cast<BrickTreeDestroyFn>(natives::At(0x526f0)); // unhooked: the hook just is not there
         host->log(entry?"Town Portal: dev: brick tree destroy found":"Town Portal: dev: brick tree destroy not found");
@@ -5995,14 +6041,15 @@ bool Init(const GreeneyeHost* host) {
     if(!g_rootCreate||!g_viewCreate||!g_worldBind||!g_viewDestroy||!g_sceneTick) return false;
     // Build 1273043: instruction boundaries verified offline;
     // the first 15 bytes contain no RIP-relative instructions or branches.
-    auto* entry=host->find("4C 89 44 24 18 55 53 56 57 41 55 41 56 41 57 48 8D AC 24 10 EF FF FF B8 F0 11 00 00",nullptr);
+    auto* entry=ProbeAt(tp_layout::kProbe_render);
     if (!entry) { host->log("Town Portal scene probe: verified render entry missing");return false; }
     g_next=reinterpret_cast<RenderFn>(host->hook(entry,reinterpret_cast<void*>(RenderHook),15,nullptr,0));
     host->log(g_next?"Town Portal scene probe: native render observer active; camera preview is opt-in":"Town Portal scene probe: hook unavailable");
     // Optional: renderView's call into the upscaler (0x13d5ab -> 0x11a870). Without it
+    // The stack slot it tests is wildcarded: 0x4b04 until the 2026-12-03 hotfix, 0x4934 since.
     // portals are drawn over the finished frame.
     if(host->redirectCall){
-        if(auto* found=host->find("00 00 83 BF 80 02 00 00 20 0F 94 85 04 4B 00 00 E8 ?? ?? ?? ??",nullptr)){
+        if(auto* found=ProbeAt(tp_layout::kProbe_upscaleSite)){
             auto* site=found+16;int32_t delta=0;std::memcpy(&delta,site+1,4);
             if(host->generation>1||site+5+delta==natives::At(0x11a870))
                 g_upscaleNext=reinterpret_cast<UpscaleFn>(host->redirectCall(site,reinterpret_cast<void*>(UpscaleHook)));
@@ -6011,7 +6058,7 @@ bool Init(const GreeneyeHost* host) {
     host->log(g_upscaleNext?"Town Portal: portals drawn inside the frame, before anti-aliasing":"Town Portal: in-frame portal drawing unavailable; portals drawn over the frame");
     // local_player_hide: movss xmm6,[rax+14a4] / subss xmm6,[rax+1494] / call threshold.
     if(host->redirectCall){
-        if(auto* found=host->find("F3 0F 10 B0 A4 14 00 00 F3 0F 5C B0 94 14 00 00 E8 ?? ?? ?? ??",nullptr)){
+        if(auto* found=ProbeAt(tp_layout::kProbe_hideThreshold)){
             auto* site=found+16;int32_t delta=0;std::memcpy(&delta,site+1,4);
             const uint8_t* target=site+5+delta;
             if(host->generation>1||(target[0]==0xF3&&target[1]==0x0F&&target[2]==0x10&&target[3]==0x05))
@@ -6020,10 +6067,10 @@ bool Init(const GreeneyeHost* host) {
     }
     host->log(g_hideThresholdNext?"Town Portal: snapshots hide the player's character":"Town Portal: player hiding unavailable; snapshots may show the character");
     if(host->redirectCall){
-        if(auto* found=host->find(snapshot::hide::equipmentCall,nullptr)){
+        if(auto* found=ProbeAt(tp_layout::kProbe_equipmentCall)){
             auto* site=found+snapshot::hide::callOffset;
             int32_t delta=0;std::memcpy(&delta,site+1,4);
-            const auto* target=host->find(snapshot::hide::equipmentTarget,nullptr);
+            const auto* target=ProbeAt(tp_layout::kProbe_equipmentTarget);
             if(site==natives::At(snapshot::hide::callRva)&&site[0]==0xe8&&
                target==natives::At(snapshot::hide::targetRva)&&
                (host->generation>1||site+5+delta==target))
@@ -6235,7 +6282,7 @@ static uint32_t RegisterProbeImage(void* registry,uint64_t now,uint32_t sourceIn
     DisplayState* display=g_display;
     if(sourceIndex>0&&sourceIndex<=2){
         auto* view=sourceIndex==1?g_target->view:reinterpret_cast<void*>(g_world->scene);
-        auto* resolution=At<void*>(view,0xe8);
+        auto* resolution=At<void*>(view,kViewResolution);
         if(!resolution)return 0;
         source=InspectImage(At<ImageView>(resolution,8));
         display=&g_auxDisplays[sourceIndex-1];

@@ -55,7 +55,7 @@ Table* Open() {
 void Publish(uint8_t* uiClient, const std::vector<PortalInstance>& portals, uint64_t now) {
     Table* table = Open();
     if (!table) return;
-    uint32_t local = uiClient ? *reinterpret_cast<uint32_t*>(uiClient + 0x18) : 0;
+    uint32_t local = uiClient ? *reinterpret_cast<uint32_t*>(uiClient + 0x20) : 0;
     Marker out[16]{};
     uint32_t count = 0;
     for (const auto& p : portals) {

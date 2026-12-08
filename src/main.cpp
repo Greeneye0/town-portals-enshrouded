@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 #include "greeneye.h"
+#include "layout_table.h"
 #include "portal_ambient.h"
 #include "portal_build.h"
 #include "portal_natives.h"
@@ -51,6 +52,23 @@ LoopFn g_nextPlay = nullptr;
 DispatchFn g_dispatch = nullptr;
 // Client offset of the server's "text chat allowed" flag; 0 when not found.
 int32_t g_textChatAllowed = 0;
+// The UI chat command's number: 0x74 up to the 11-04 build; the 2026-12-01 patch inserted 4 UI commands at 0x12,
+// so 0x78 since. Chosen from UiDispatch's command count (cmp eax, count at UiDispatch+0x1f); 0 = an unknown command
+// table: hidden protocol lines are not sent.
+uint8_t g_chatCommand = 0;
+
+// The start of the function holding code, from the exe's function table (survives prologue changes).
+uint8_t* FunctionOf(uint8_t* code) {
+    if (!code) return nullptr;
+    DWORD64 image = 0;
+    const RUNTIME_FUNCTION* fn = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(code), &image, nullptr);
+    for (int guard = 0; fn && guard < 16; ++guard) {
+        auto* unwind = reinterpret_cast<const uint8_t*>(image + fn->UnwindInfoAddress);
+        if (!(unwind[0] >> 3 & 0x4)) return reinterpret_cast<uint8_t*>(image + fn->BeginAddress);
+        fn = reinterpret_cast<const RUNTIME_FUNCTION*>(unwind + 4 + ((unwind[2] + 1) & ~1u) * 2);
+    }
+    return nullptr;
+}
 void** g_root = nullptr;
 void* g_currentApp = nullptr;
 
@@ -97,7 +115,8 @@ struct PendingClose { uint64_t portalId = 0, at = 0; } g_pendingClose;
 
 bool OthersInWorld(uint8_t* uiClient) {
     __try {
-        uint64_t count = *reinterpret_cast<uint64_t*>(uiClient + 0x4642c8);
+        if (!tp_layout::T.names) return false;
+        uint64_t count = *reinterpret_cast<uint64_t*>(uiClient + tp_layout::T.players + 8);
         return count > 1 && count <= 64;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -138,8 +157,8 @@ void Log(const char* msg) {
 }
 
 void* GetGameClient(void* app) {
-    auto* ui = app ? at<void*>(app, 0x352a0) : nullptr;
-    return ui ? at<void*>(ui, 0x1b8) : nullptr;
+    auto* ui = app ? at<void*>(app, tp_layout::T.appUi) : nullptr;
+    return ui ? at<void*>(ui, tp_layout::T.uiGameClient) : nullptr;
 }
 
 uint8_t* g_cachedUiClient = nullptr;
@@ -156,7 +175,7 @@ uint8_t* GetUiClient() {
         }
     }
     if (void* gc = GetGameClient(g_currentApp)) {
-        return static_cast<uint8_t*>(gc) + 0x1f0;
+        return static_cast<uint8_t*>(gc) + tp_layout::T.uiClient;
     }
     return g_cachedUiClient;
 }
@@ -175,6 +194,10 @@ bool IsGameFocused() {
 // keys as raw input (WM_INPUT); a message hook on its window thread turns the key-down into
 // WM_NULL there. Town Portal itself reads the key with GetAsyncKeyState, which still sees it.
 // Releases pass, so no key sticks. Removed in HotPrepare before this generation unloads.
+// Kept only while a press would travel (the owner's rule, 2026-11-29 audit): the prompt is up only then
+// (in reach, no cooldown, playing, nothing typed), the time is cleared on the first tick without it
+// (SafeLoopTick; the 250 ms is only a fallback for ticks that stop), and E with Ctrl (the game's dodge)
+// or Alt held is not the portal's (RunGameplayTick ignores it), so it goes to the game.
 std::atomic<uint64_t> g_portalPromptUntil{0};
 std::atomic<int> g_interactVk[2]{{'E'}, {0}};
 HHOOK g_keyHook = nullptr;
@@ -188,7 +211,8 @@ LRESULT CALLBACK PortalKeyHook(int code, WPARAM wp, LPARAM lp) {
             if (GetRawInputData(reinterpret_cast<HRAWINPUT>(msg->lParam), RID_INPUT, &input, &size, sizeof(RAWINPUTHEADER)) != UINT(-1) &&
                 input.header.dwType == RIM_TYPEKEYBOARD && input.data.keyboard.VKey &&
                 (input.data.keyboard.VKey == g_interactVk[0].load() || input.data.keyboard.VKey == g_interactVk[1].load()) &&
-                !(input.data.keyboard.Flags & RI_KEY_BREAK))
+                !(input.data.keyboard.Flags & RI_KEY_BREAK) &&
+                !greeneye::input::KeyDown(VK_CONTROL) && !greeneye::input::KeyDown(VK_MENU))
                 msg->message = WM_NULL;
         }
     }
@@ -210,12 +234,15 @@ void RemoveKeyHook() {
     g_portalPromptUntil = 0;
 }
 
+// The game's text editor sets this flag for any of its fields (the chat is also screen 43, not 1); another
+// mod's text box (the map's Settings search) says so through the shared typing tick (input_binds.h).
 bool IsTextInputActive() {
+    if (greeneye::input::SomeoneTyping()) return true;
     void* g = g_root ? *g_root : nullptr;
     if (!g) return false;
     auto* owner = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(g) + 0xd0);
     if (!owner || !*reinterpret_cast<void**>(owner)) return false;
-    return owner[0x2fe70] != 0;
+    return tp_layout::T.textEdit && owner[tp_layout::T.textEdit] != 0;
 }
 
 bool KeyDown(int vk) {
@@ -251,6 +278,23 @@ bool InteractKeyDown() {
     return false;
 }
 
+// The cast binding's keyboard part going down: its key with the chord's own modifiers held. Shift (sprint) and
+// Ctrl (dodge) held on top are the player moving, so T still opens a portal (exact matching had ignored it);
+// Alt must match, as other mods' keys are Alt chords. A chord of modifiers alone matches exactly.
+bool CastKeyStarts(const greeneye::input::Binding& b) {
+    for (int i = 0; i < b.keyCount; ++i) {
+        const greeneye::input::KeyChord& c = b.keys[i];
+        if (c.Empty()) continue;
+        if (!c.vk) {
+            if (greeneye::input::ChordHeld(c, [](int vk) { return KeyDown(vk); })) return true;
+            continue;
+        }
+        if (KeyDown(c.vk) && (!c.shift || KeyDown(VK_SHIFT)) && (!c.ctrl || KeyDown(VK_CONTROL)) && KeyDown(VK_MENU) == c.alt)
+            return true;
+    }
+    return false;
+}
+
 // The key cap for the cast binding on the prompt: the controller's when a pad was used lately.
 uint64_t g_padUsedAt = 0;
 std::string CastKeyCap(const greeneye::input::Binding& cast) {
@@ -276,17 +320,14 @@ std::string CastKeyCap(const greeneye::input::Binding& cast) {
 // The gamepad button that uses a portal (the game's Interact, Y unless rebound; or InteractKey's Pad:
 // part), through XInput (Steam Input and Proton provide it too).
 std::atomic<uint16_t> g_interactPadButtons{0x8000};
+greeneye::input::SharedBinding g_interactPadChoice; // InteractKey's Pad: part; none: the game's button above
 bool PadInteractDown() {
     using namespace greeneye::input;
     const PadState pad = ReadPad();
     (void)portal::rules::InteractKeys(); // reads the file's choice
     const Binding& choice = portal::rules::InteractPadChoice();
-    if (choice.padCount) {
-        uint16_t buttons = 0;
-        for (int k = 0; k < choice.padCount; ++k) buttons |= choice.pads[k].buttons;
-        g_interactPadButtons = buttons;
-        return PadHeld(choice, pad);
-    }
+    g_interactPadChoice.Set(choice);
+    if (choice.padCount) return PadHeld(choice, pad);
     const auto binding = portal::bindings::GameInteractKeys().pad;
     static uint16_t loggedButtons = 0;
     if (binding.buttons != loggedButtons) {
@@ -302,23 +343,42 @@ bool PadInteractDown() {
 // What the game reads from a pad: the cast chord's button while its modifier is held on the play
 // screen, and the interact button while the portal prompt shows (as PortalKeyHook does for the key),
 // each hidden until it comes up.
+// The cast chord's part is kept only while a cast can happen (canAcceptHotkeys: playing, focused, nothing typed,
+// not travelling, alive), cleared on the first tick without it; the 250 ms is a fallback for ticks that stop.
 greeneye::input::SharedBinding g_castPad;
 std::atomic<uint64_t> g_castPadLiveUntil{0};
+bool g_castPadLiveTick = false; // this tick reached the cast keys with a cast possible
+
+// The buttons of a custom Interact choice (InteractKey=..., Pad:LB+A) to keep while the prompt shows: a lone
+// button whole; a chord's face and D-pad buttons only while the rest of it is held. Never the chord's modifier
+// (LB stays the game's), and never A pressed without LB, which does not travel.
+uint16_t InteractKeepMask(const greeneye::input::Binding& b, const greeneye::input::PadState& pad) {
+    uint16_t keep = 0;
+    for (int k = 0; k < b.padCount; ++k) {
+        const greeneye::input::PadChord& c = b.pads[k];
+        if (!c.lt && !c.rt && c.buttons && (c.buttons & (c.buttons - 1)) == 0) keep |= c.buttons;
+    }
+    return uint16_t(keep | greeneye::input::PadHideMask(b, pad));
+}
+
 void PortalPadFilter(XINPUT_GAMEPAD& pad, DWORD user) {
     using namespace greeneye::input;
     static PadHide hide;
     const uint64_t now = GetTickCount64();
+    const PadState state{pad.wButtons, pad.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD, pad.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD};
     uint16_t mask = 0;
-    if (now < g_castPadLiveUntil.load())
-        mask |= PadHideMask(g_castPad.Get(), PadState{pad.wButtons, pad.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD, pad.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD});
-    if (now < g_portalPromptUntil.load()) mask |= g_interactPadButtons.load();
+    if (now < g_castPadLiveUntil.load()) mask |= PadHideMask(g_castPad.Get(), state);
+    if (now < g_portalPromptUntil.load()) {
+        const Binding choice = g_interactPadChoice.Get();
+        mask |= choice.padCount ? InteractKeepMask(choice, state) : g_interactPadButtons.load();
+    }
     pad.wButtons = hide.Apply(pad.wButtons, user, mask);
 }
 
 void SendHiddenLine(void* gameClient, std::string_view text) {
-    if (!gameClient || !g_dispatch || text.empty() || text.size() > 240) return;
+    if (!gameClient || !g_dispatch || !g_chatCommand || text.empty() || text.size() > 240) return;
     alignas(8) uint8_t command[0x410]{};
-    command[0] = 0x74;
+    command[0] = g_chatCommand;
     command[1] = portal::kChatType;
     std::memcpy(command + 2, text.data(), text.size());
     at<uint16_t>(command, 0x402) = static_cast<uint16_t>(text.size());
@@ -373,9 +433,10 @@ bool GetPlayerPosAndFacing(uint8_t* uiClient, float& outX, float& outY, float& o
                            float& outDirX, float& outDirZ) {
     if (!uiClient) return false;
 
-    // Extract camera 3D position and forward look vector from View Matrix (uiClient + 0x1d20)
+    // Extract camera 3D position and forward look vector from View Matrix (uiClient + client.view, layout_table.cpp)
     float v[16]{};
-    std::memcpy(v, uiClient + 0x1d20, sizeof(v));
+    if (!tp_layout::T.position) return false;
+    std::memcpy(v, uiClient + tp_layout::T.uiView, sizeof(v));
     float camX = -(v[0] * v[12] + v[1] * v[13] + v[2] * v[14]);
     float camY = -(v[4] * v[12] + v[5] * v[13] + v[6] * v[14]);
     float camZ = -(v[8] * v[12] + v[9] * v[13] + v[10] * v[14]);
@@ -383,11 +444,12 @@ bool GetPlayerPosAndFacing(uint8_t* uiClient, float& outX, float& outY, float& o
     bool gotPos = false;
     float wx = 0.0f, wy = 0.0f, wz = 0.0f;
 
-    // 1. Primary live 64-bit fixed-point player world position from clientWorld (+0x47d2f0)
-    if (uint8_t* clientWorld = *reinterpret_cast<uint8_t**>(uiClient + 0x47d2f0)) {
-        int64_t rawX = *reinterpret_cast<int64_t*>(clientWorld + 0x2c08);
-        int64_t rawY = *reinterpret_cast<int64_t*>(clientWorld + 0x2c10);
-        int64_t rawZ = *reinterpret_cast<int64_t*>(clientWorld + 0x2c18);
+    // 1. Primary live 64-bit fixed-point player world position from clientWorld (the game client's world and the
+    //    world's player position, layout_table.cpp; Find and Quick Deposit read the same field).
+    if (uint8_t* clientWorld = *reinterpret_cast<uint8_t**>(uiClient + (tp_layout::T.clientWorld - tp_layout::T.uiClient))) {
+        int64_t rawX = *reinterpret_cast<int64_t*>(clientWorld + tp_layout::T.worldPlayerPos);
+        int64_t rawY = *reinterpret_cast<int64_t*>(clientWorld + tp_layout::T.worldPlayerPos + 8);
+        int64_t rawZ = *reinterpret_cast<int64_t*>(clientWorld + tp_layout::T.worldPlayerPos + 16);
         if (rawX != 0 || rawZ != 0) {
             float px = static_cast<float>(static_cast<double>(rawX) * portal::kInvFixedScale);
             float py = static_cast<float>(static_cast<double>(rawY) * portal::kInvFixedScale);
@@ -401,13 +463,13 @@ bool GetPlayerPosAndFacing(uint8_t* uiClient, float& outX, float& outY, float& o
         }
     }
 
-    // 2. Fallback to UI player coordinates in d0 (+0x14030 / +0x14038 / +0x14040)
+    // 2. Fallback to UI player coordinates in d0 (uiState.playerPos, layout_table.cpp)
     if (!gotPos && g_root && *g_root) {
         if (auto** pD0 = *reinterpret_cast<uint8_t***>(static_cast<uint8_t*>(*g_root) + 0xd0)) {
             if (uint8_t* d0 = *pD0) {
-                int64_t rawPx = *reinterpret_cast<int64_t*>(d0 + 0x14030);
-                int64_t rawPy = *reinterpret_cast<int64_t*>(d0 + 0x14038);
-                int64_t rawPz = *reinterpret_cast<int64_t*>(d0 + 0x14040);
+                int64_t rawPx = *reinterpret_cast<int64_t*>(d0 + tp_layout::T.uiStatePlayerPos);
+                int64_t rawPy = *reinterpret_cast<int64_t*>(d0 + tp_layout::T.uiStatePlayerPos + 8);
+                int64_t rawPz = *reinterpret_cast<int64_t*>(d0 + tp_layout::T.uiStatePlayerPos + 16);
                 if (rawPx != 0 || rawPz != 0) {
                     float px = static_cast<float>(rawPx) / 65536.0f;
                     float py = static_cast<float>(rawPy) / 65536.0f;
@@ -423,11 +485,11 @@ bool GetPlayerPosAndFacing(uint8_t* uiClient, float& outX, float& outY, float& o
         }
     }
 
-    // 3. Fallback to uiClient + 0x38 / +0x3c / +0x40
+    // 3. Fallback to the UI client's float position (client.position, layout_table.cpp)
     if (!gotPos) {
-        float cpx = *reinterpret_cast<float*>(uiClient + 0x38);
-        float cpy = *reinterpret_cast<float*>(uiClient + 0x3c);
-        float cpz = *reinterpret_cast<float*>(uiClient + 0x40);
+        float cpx = *reinterpret_cast<float*>(uiClient + tp_layout::T.uiPos);
+        float cpy = *reinterpret_cast<float*>(uiClient + tp_layout::T.uiPos + 4);
+        float cpz = *reinterpret_cast<float*>(uiClient + tp_layout::T.uiPos + 8);
         if (std::isfinite(cpx) && std::isfinite(cpz) &&
             cpx > 100.0f && cpx < 12000.0f && cpz > 100.0f && cpz < 12000.0f) {
             wx = cpx;
@@ -478,14 +540,15 @@ bool GetPlayerPosAndFacing(uint8_t* uiClient, float& outX, float& outY, float& o
 }
 
 // The client's altar list, rebuilt by the game every update (evidence:
-// C:\temp\enshrouded-re\out\preferred-altar\evidence.txt): records of 0xBC8 bytes at uiClient+0x44b810, each listing
+// C:\temp\enshrouded-re\out\preferred-altar\evidence.txt): records of 0xBC8 bytes at uiClient+altars (layout_table.cpp), each listing
 // altars of 0x48 bytes (entity id +0x00, fixed-point position +0x28/+0x30/+0x38, and +0x40
 // the preferred spawn flag copied from ClientBaseIdComponent.isPreferredSpawnAltar). The
 // Flame Altar menu reads the same flag.
 bool ReadPreferredAltar(uint8_t* uiClient, int64_t out[3]) {
     __try {
-        auto* records = *reinterpret_cast<uint8_t**>(uiClient + 0x44b810);
-        uint64_t count = *reinterpret_cast<uint64_t*>(uiClient + 0x44b818);
+        if (!tp_layout::T.altarsOn) return false;
+        auto* records = *reinterpret_cast<uint8_t**>(uiClient + tp_layout::T.altars);
+        uint64_t count = *reinterpret_cast<uint64_t*>(uiClient + tp_layout::T.altars + 8);
         if (!records || count == 0 || count > 64) return false;
         for (uint64_t r = 0; r < count; ++r) {
             uint8_t* record = records + r * 0xBC8;
@@ -530,14 +593,14 @@ bool FindPreferredSpawnAltar(uint8_t* uiClient, float playerX, float playerZ,
     constexpr uint32_t kPreferredIconHash = 0x6a56c5b3u;
     constexpr uint32_t kAltarHash = 0xa447cba3u;
     constexpr uint32_t kCinderVaultHash = 0x813080bcu;
-    constexpr size_t kArrays[2] = {0x36ea00, 0x3e6a78};
+    const size_t kArrays[2] = {tp_layout::T.markersA, tp_layout::T.markersB}; // layout_table.cpp
 
     int bestTier = 99;
     float bestDistSq = 1e18f;
     portal::FixedPos bestFixed{};
     float bestX = 0.0f, bestY = 0.0f, bestZ = 0.0f;
 
-    for (size_t a = 0; a < 2; ++a) {
+    for (size_t a = 0; a < 2 && tp_layout::T.places; ++a) {
         uint8_t* base = *reinterpret_cast<uint8_t**>(uiClient + kArrays[a]);
         uint64_t count = *reinterpret_cast<uint64_t*>(uiClient + kArrays[a] + 8);
         if (!base || count == 0 || count > 10000) continue;
@@ -781,7 +844,7 @@ void CheckArrival(void* gameClient, float px, float py, float pz) {
 bool ExecutePortalTeleport(void* gameClient, const portal::FixedPos& targetFixed, uint32_t tint = 0,
                            const char* destination = nullptr) {
     if (!gameClient) return false;
-    uint32_t entity = (at<uint32_t>(gameClient, 0x466b44) & 0x3fu) + 1u;
+    uint32_t entity = (at<uint32_t>(gameClient, tp_layout::T.clientPlayer) & 0x3fu) + 1u;
     static uint64_t remoteBusyUntil = 0;
     uint64_t now = GetTickCount64();
     if (now < remoteBusyUntil && !portal::travel::HostsWorld()) return false;
@@ -1616,7 +1679,7 @@ void UpdateColours(uint8_t* uiClient, void* gameClient, uint64_t now) {
     static uint32_t toldId = 0;
     if (now < decideAt) return;
     decideAt = now + 500;
-    const uint32_t local = *reinterpret_cast<uint32_t*>(uiClient + 0x18);
+    const uint32_t local = *reinterpret_cast<uint32_t*>(uiClient + 0x20);
     const int mine = portal::rules::PreferredColour();
     if (local) portal::colors::SetPreference(local, mine);
     uint32_t ids[64]{};
@@ -1811,7 +1874,7 @@ void TryOpenPortalAtPlayer(void* gameClient, uint8_t* uiClient,
     inst.ownerVisitedBase = false;
     inst.portalId = now;
     inst.ownerAccount = localAccount;
-    inst.ownerPlayerId = *reinterpret_cast<uint32_t*>(uiClient + 0x18);
+    inst.ownerPlayerId = *reinterpret_cast<uint32_t*>(uiClient + 0x20);
     inst.openedTick = now;
     inst.lastSyncTick = now;
 
@@ -1944,6 +2007,46 @@ void ResetTravelPresentation() {
     portal::casting::UnlockMovement();
 }
 
+// A freeze can lose server messages for good: the game keeps about 64 ticks (~1 s) of them, and
+// when its main thread stalls longer it throws the oldest away unapplied, though the server has
+// counted them as delivered (portal_travel.cpp, RunResync). Entities created in them never show:
+// a chest's glow with no chest, unseen doors and enemies. Measured here as the gap between two
+// gameplay ticks in one world; 2 s after the last long gap (a run of hitches asks once) the host
+// is asked to send what is round this player again. [Portals] ResyncAfterFreeze=false turns it off.
+constexpr uint64_t kFreezeMs = 900;
+struct FreezeWatch { void* world = nullptr; uint64_t lastTick = 0, askAt = 0, longest = 0; };
+FreezeWatch g_freeze;
+void CheckFreeze(void* gameClient, void* world, uint8_t* uiClient) {
+    const uint64_t now = GetTickCount64();
+    if (world != g_freeze.world) { g_freeze = {world, now, 0, 0}; return; } // a new world is sent whole
+    const uint64_t gap = now - g_freeze.lastTick;
+    g_freeze.lastTick = now;
+    if (gap >= kFreezeMs && gap < 10ull * 60 * 1000) {
+        g_freeze.askAt = now + 2000;
+        if (gap > g_freeze.longest) g_freeze.longest = gap;
+    }
+    if (!g_freeze.askAt || now < g_freeze.askAt) return;
+    const uint64_t longest = g_freeze.longest;
+    g_freeze.askAt = 0;
+    g_freeze.longest = 0;
+    if (!portal::rules::ResyncAfterFreeze() || !uiClient) return;
+    const uint32_t playerId = *reinterpret_cast<uint32_t*>(uiClient + 0x20);
+    if (!playerId) return;
+    const bool hosts = portal::travel::HostsWorld();
+    if (!hosts && g_hostMod != HostMod::present) return; // only a host with Town Portal can do it
+    char line[160]{};
+    std::snprintf(line, sizeof(line), "Town Portal: the game froze for %llu ms; asking the %s to send what is round player %u again",
+                  static_cast<unsigned long long>(longest), hosts ? "server in this game" : "host", playerId);
+    Log(line);
+    if (hosts) {
+        portal::travel::RequestResync(playerId);
+    } else {
+        char ask[32]{};
+        std::snprintf(ask, sizeof(ask), "/tpr1 %u", playerId);
+        SendHiddenLine(gameClient, ask);
+    }
+}
+
 void RunGameplayTick(void* app, std::vector<portal::PortalInstance>& outPortals,
                      float& outPx, float& outPy, float& outPz,
                      char* outPrompt, size_t promptCap) {
@@ -1952,7 +2055,7 @@ void RunGameplayTick(void* app, std::vector<portal::PortalInstance>& outPortals,
     if (g_paused) return;
 
     void* gameClient = GetGameClient(app);
-    void* currentWorld = gameClient ? at<void*>(gameClient, 0x47d4e0) : nullptr;
+    void* currentWorld = gameClient ? (tp_layout::T.clientWorld ? at<void*>(gameClient, tp_layout::T.clientWorld) : nullptr) : nullptr;
     portal::travel::SetClient(currentWorld ? gameClient : nullptr);
     portal::casting::Bind(currentWorld ? gameClient : nullptr);
     if(portal::sharing::Enabled()){
@@ -1991,10 +2094,11 @@ void RunGameplayTick(void* app, std::vector<portal::PortalInstance>& outPortals,
 
     g_hostMod = EnsureHostHandshake(gameClient, currentWorld);
     if (g_hostMod == HostMod::present) AskHostRules(gameClient, currentWorld);
+    CheckFreeze(gameClient, currentWorld, uiClient);
     // While a portal shows its far side live, the host is asked to send what lives there.
     if (static uint64_t askedFar = 0; uiClient && g_hostMod == HostMod::present && GetTickCount64() - askedFar > 2000) {
         float farX = 0, farZ = 0;
-        const uint32_t playerId = *reinterpret_cast<uint32_t*>(uiClient + 0x18);
+        const uint32_t playerId = *reinterpret_cast<uint32_t*>(uiClient + 0x20);
         if (playerId && portal::sceneprobe::LiveFarPoint(farX, farZ)) {
             askedFar = GetTickCount64();
             if (portal::travel::HostsWorld()) portal::travel::RequestFarView(playerId, farX, farZ);
@@ -2076,11 +2180,17 @@ void RunGameplayTick(void* app, std::vector<portal::PortalInstance>& outPortals,
     // the key comes up; held for kHoldToCloseMs it closes this player's open portal instead.
     const greeneye::input::Binding castBinding = portal::rules::OpenPortalBinding();
     g_castPad.Set(castBinding);
-    if (inPlayHud) g_castPadLiveUntil = GetTickCount64() + 250;
+    // LB + Y is kept from the game only where a cast can happen (not dead, typing or travelling: 2026-11-29 audit).
+    g_castPadLiveUntil = canAcceptHotkeys ? GetTickCount64() + 250 : 0;
+    g_castPadLiveTick = canAcceptHotkeys;
     const greeneye::input::PadState padNow = greeneye::input::ReadPad();
     if (padNow.buttons || padNow.lt || padNow.rt) g_padUsedAt = GetTickCount64();
-    bool tDown = canAcceptHotkeys && (greeneye::input::KeysHeld(castBinding, [](int vk) { return KeyDown(vk); }) ||
-                                      greeneye::input::PadHeld(castBinding, padNow));
+    // A press starts on the chord (CastKeyStarts: Shift or Ctrl held for sprint or dodge don't stop T) and lasts
+    // while its key is down, whatever modifiers come and go: Shift pressed before T came up had read as the
+    // release and opened a portal mid-press.
+    const bool keyHeld = g_tWasDown ? greeneye::input::KeyOfHeld(castBinding, [](int vk) { return KeyDown(vk); }) || CastKeyStarts(castBinding)
+                                    : CastKeyStarts(castBinding);
+    bool tDown = canAcceptHotkeys && (keyHeld || greeneye::input::PadHeld(castBinding, padNow));
 #ifdef TOWN_PORTAL_DEV
     tDown = tDown || (canAcceptHotkeys && GetTickCount64() < g_devCastKeyUntil);
 #endif
@@ -2106,9 +2216,12 @@ void RunGameplayTick(void* app, std::vector<portal::PortalInstance>& outPortals,
     const bool padInteract = PadInteractDown();
     if (greeneye::input::PadHeld(castBinding, padNow)) padInteractIsCast = true;
     else if (!padInteract) padInteractIsCast = false;
-    bool ePhysical = InteractKeyDown() || (padInteract && !padInteractIsCast);
-    bool eDown = canAcceptHotkeys && ePhysical &&
-                 !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU);
+    // E with Ctrl (dodge) or Alt held is not the portal's, and PortalKeyHook lets it through to the game;
+    // the controller's button doesn't care about the keyboard's modifiers (its press was kept from the game).
+    const bool keyInteract = InteractKeyDown();
+    const bool padUse = padInteract && !padInteractIsCast;
+    bool ePhysical = keyInteract || padUse;
+    bool eDown = canAcceptHotkeys && ((keyInteract && !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU)) || padUse);
     bool ePressed = eDown && !g_eWasDown;
     g_eWasDown = ePhysical;
 #ifdef TOWN_PORTAL_DEV
@@ -2222,7 +2335,12 @@ void RunGameplayTick(void* app, std::vector<portal::PortalInstance>& outPortals,
         }
     }
 
-    if (!nearestPortal || minPortalDist > 2.95f || !inPlayHud || textActive || travelling || dead) return;
+    // One reach for the prompt and the travel: the prompt had shown (and kept E / Y) out to 2.95 m while travel
+    // needed 2.85 m, a dead band (2026-11-29 audit).
+    constexpr float kPortalReach = 2.85f;
+    if (!nearestPortal || !(minPortalDist < kPortalReach) || !inPlayHud || textActive || travelling || dead) return;
+    // Just through a portal, or casting: a press would not travel, so no prompt and E / Y stay the game's.
+    if (now < g_lastTeleportTick + 900 || now < g_castUntil) return;
     // Still forming (its caster is channeling): no prompt, no travel.
     if (nearestPortal->closing || now - std::min(now, nearestPortal->openedTick) < portal::kPortalFormMs) return;
     const auto& nearestEnd = nearestIsFieldSide ? nearestPortal->fieldEnd : nearestPortal->baseEnd;
@@ -2262,14 +2380,14 @@ void RunGameplayTick(void* app, std::vector<portal::PortalInstance>& outPortals,
             std::snprintf(outPrompt + used, promptCap - used, "\x1f%s\x1f%s", cap,
                           portal::text::Get(portal::render::Language(), portal::text::HoldToClose));
     }
-    g_portalPromptUntil = GetTickCount64() + 250; // E belongs to the portal while this shows
+    g_portalPromptUntil = GetTickCount64() + 250; // E belongs to the portal while this shows (cleared in SafeLoopTick once it doesn't)
     g_promptAnchor[0] = nearestEnd.wx + nearestEnd.rx * 1.25f;
     g_promptAnchor[1] = nearestEnd.wy + 1.3f;
     g_promptAnchor[2] = nearestEnd.wz + nearestEnd.rz * 1.25f;
-    const uint32_t tint = portal::colors::ForPlayer(nearestPortal->ownerPlayerId, *reinterpret_cast<uint32_t*>(uiClient + 0x18));
+    const uint32_t tint = portal::colors::ForPlayer(nearestPortal->ownerPlayerId, *reinterpret_cast<uint32_t*>(uiClient + 0x20));
 
     // Passing through the plane never initiates travel. Holding E cannot retrigger it.
-    bool keyTriggered = (ePressed && minPortalDist < 2.85f && now >= g_lastTeleportTick + 900 && now>=g_castUntil);
+    bool keyTriggered = ePressed; // in reach, no cooldown: checked above, where the prompt is decided
 
     if (keyTriggered && PortalsAvailable()) {
         if (nearestIsFieldSide) {
@@ -2331,12 +2449,18 @@ int TickFault(EXCEPTION_POINTERS* info) {
 }
 
 void SafeLoopTick(void* app) {
+    g_castPadLiveTick = false;
     __try {
         RunGameplayTick(app, g_framePortals, g_framePx, g_framePy, g_framePz,
                         g_framePrompt, sizeof(g_framePrompt));
     } __except (TickFault(GetExceptionInformation())) {
         Log("Town Portal: exception in gameplay tick");
     }
+    // No prompt this tick: E / Y go back to the game at once (they had been kept 250 ms after the prompt went,
+    // so E pressed on a chest just turned to was lost: 2026-11-29 audit). Same for LB + Y when the tick left
+    // before the cast keys (no world, paused).
+    if (!g_framePrompt[0]) g_portalPromptUntil = 0;
+    if (!g_castPadLiveTick) g_castPadLiveUntil = 0;
 }
 
 void LoopHook(void* app) {
@@ -2426,7 +2550,7 @@ extern "C" __declspec(dllexport) int TownPortalDevControl(
     if (!request||!status||request->size!=sizeof(*request)||status->size!=sizeof(*status)) return -1;
     uint8_t* ui=GetUiClient();
     void* client=GetGameClient(g_currentApp);
-    if (!ui||!client||!at<void*>(client,0x47d4e0)) return -2;
+    if (!ui||!client||!(tp_layout::T.clientWorld?at<void*>(client,tp_layout::T.clientWorld):nullptr)) return -2;
     float x{},y{},z{},dx{},dz{};
     if (!GetPlayerPosAndFacing(ui,x,y,z,dx,dz)) return -2;
     uint64_t owner=portal::travel::LocalSteamAccount();
@@ -2591,6 +2715,7 @@ GREENEYE_MOD_START {
         return false;
     }
 
+    portal::natives::ResolveLayout(host, serverSide);
     if (!serverSide) portal::natives::Resolve(host);
     portal::rules::WriteDefaults();
     portal::rules::WriteControlsDefaults();
@@ -2603,22 +2728,20 @@ GREENEYE_MOD_START {
     portal::rules::AddPortalsKey(L"NoFun", portal::rules::kNoFunKey);
 
     if (serverSide) {
-        Log("Town Portals 2.0.4: server companion loaded");
+        Log("Town Portals 2.0.7: server companion loaded");
         return true;
     }
 
-    auto* mapTail = host->find("48 8D AC 24 A0 F8 FF FF 48 81 EC 60 08 00 00 48 8B 05", nullptr);
-    auto* loop = host->find("40 53 55 56 57 41 54 41 55 41 56 41 57 48 81 EC 98 00 00 00 48 8D 81 78 4F 03 00", nullptr);
-    auto* send = host->find("4C 8B DC 55 56 57 49 8D AB 18 FF FF FF", nullptr);
-    auto* play = host->find("4C 8B DC 55 49 8D AB E8 FD FF FF 48 81 EC 10 03 00 00", nullptr);
-    if (!mapTail || !loop || !send || !play) {
+    // The UI hooks, the UI root and the command numbers come from the layout table (layout_table.cpp).
+    using tp_layout::T;
+    auto* loop = T.loop;
+    auto* send = T.dispatch;
+    auto* play = T.play;
+    if (!T.ui) {
         Log("Town Portal: unsupported UI signatures; disabled");
         return false;
     }
-
-    int32_t disp = 0;
-    host->read(mapTail + 0x12, &disp, 4);
-    g_root = reinterpret_cast<void**>(mapTail + 0x16 + disp);
+    g_root = T.g;
 
     if (!portal::render::Init(host, g_root)) {
         Log("Town Portal: portal renderer bindings unavailable; disabled");
@@ -2628,23 +2751,17 @@ GREENEYE_MOD_START {
     portal::sceneprobe::Init(host);
 
     g_dispatch = reinterpret_cast<DispatchFn>(send);
-    // cmp byte [rdi+allowed],0 / jne / cmp byte [rdx+1],4 in the chat command (0x74).
-    if (auto* check = static_cast<uint8_t*>(host->find("80 BF ?? ?? ?? ?? 00 75 ?? 80 7A 01 04", nullptr)))
-        host->read(check + 2, &g_textChatAllowed, 4);
+    // The send-chat command's number, from the dispatcher's own cases (0x74; 0x78 since 2026-12-01), and its "cmp byte
+    // [rdi+allowed],0 / jne / cmp byte [rdx+1],4".
+    g_chatCommand = T.chat ? T.cmdSendChat : 0;
+    g_textChatAllowed = T.chat ? int32_t(T.chatAllowed) : 0;
+    if (!g_chatCommand) Log("Town Portal: portals on servers off: the chat command was not found");
     // movzx ecx, byte [rsi+disp32] ... mov [rsi+disp32], al: the ready-for-gameplay latch.
-    if (auto* ready = static_cast<uint8_t*>(host->find(
-            "0F B6 8E ?? ?? ?? ?? 84 DB 74 12 45 84 F6 74 0D 45 84 FF 75 08 84 C0 75 04 B0 01 EB 02 32 C0 0A C1 88 86", nullptr)))
-        host->read(ready + 3, &g_areaReady, 4);
+    g_areaReady = T.areaReadyOn ? int32_t(T.areaReady) : 0;
     if (!g_areaReady) Log("Town Portal: area-ready signal not found; arrival waits on terrain instead");
-    // player_fog_update: movzx ecx,[rax] ... mov [rax+fogType],cl; sete cl ... mov [rax+deadly],cl.
-    if (auto* fog = static_cast<uint8_t*>(host->find(
-            "0F B6 08 48 8B 44 24 ?? 80 F9 03 88 88 ?? ?? ?? ?? 0F 94 C1 48 8B 44 24 ?? 88 88 ?? ?? ?? ??", nullptr)))
-        host->read(fog + 13, &g_fogType, 4);
-    // player_ui: shr edx,12h / and dl,1 / mov [rsi+bigDungeon],dl (playerStateMask bit 18).
-    if (auto* dungeon = static_cast<uint8_t*>(host->find("C1 EA 12 80 E2 01 88 96 ?? ?? ?? ??", nullptr)))
-        host->read(dungeon + 8, &g_bigDungeon, 4);
-    if (g_fogType <= 0 || g_fogType > 0x800000) g_fogType = 0;
-    if (g_bigDungeon <= 0 || g_bigDungeon > 0x800000) g_bigDungeon = 0;
+    // player_fog_update's Shroud type and player_ui's Hollow Halls bit (playerStateMask bit 18).
+    g_fogType = T.shroud ? int32_t(T.fogType) : 0;
+    g_bigDungeon = T.dungeon ? int32_t(T.bigDungeon) : 0;
     {
         char line[160]{};
         std::snprintf(line, sizeof(line), "Town Portal: Shroud state %s, Hollow Halls state %s",
@@ -2652,10 +2769,7 @@ GREENEYE_MOD_START {
                       g_bigDungeon ? "found" : "not found (area boxes only)");
         Log(line);
     }
-    if (g_textChatAllowed <= 0 || g_textChatAllowed > 0x800000) {
-        g_textChatAllowed = 0;
-        Log("Town Portal: chat permission check not found; portals on servers need text chat enabled");
-    }
+    if (!g_textChatAllowed) Log("Town Portal: chat permission check not found; portals on servers need text chat enabled");
     g_nextLoop = reinterpret_cast<LoopFn>(host->hook(loop, reinterpret_cast<void*>(LoopHook), 13, nullptr, 0));
     g_nextPlay = reinterpret_cast<LoopFn>(host->hook(play, reinterpret_cast<void*>(PlayHook), 18, nullptr, 0));
     if (!serverSide) greeneye::hints::Init(host);
@@ -2669,7 +2783,7 @@ GREENEYE_MOD_START {
     portal::casting::Init(host);
     LogGraphicsAdapters();
 
-    Log("Town Portals 2.0.4: press T or LB+Y on a controller (OpenPortalKey in town-portal.ini) to open a portal to your Preferred Spawn Flame Altar");
+    Log("Town Portals 2.0.7: press T or LB+Y on a controller (OpenPortalKey in town-portal.ini) to open a portal to your Preferred Spawn Flame Altar");
     return true;
 }
 
