@@ -5,10 +5,12 @@
 #include <dxgi.h>
 #pragma comment(lib, "advapi32.lib") // RegGetValueW: Steam's folder, for the game's volume settings
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -76,7 +78,7 @@ uint64_t g_frame = 0;
 uint64_t g_seenPlayFrame = 0;
 void* g_lastWorld = nullptr;
 
-bool g_paused = false;
+std::atomic<bool> g_paused{false};
 bool g_tWasDown = false;
 // Holding the cast key this long closes the player's own portal (a tap opens one).
 constexpr uint64_t kHoldToCloseMs = 1000;
@@ -870,7 +872,7 @@ void BroadcastPortalOpen(void* gameClient, const portal::PortalInstance& inst) {
     if (!gameClient) return;
     char line[240]{};
     int len = portal::FormatPortalSync(line, sizeof(line), inst);
-    if (len > 0) {
+    if (len > 0 && static_cast<size_t>(len) < sizeof(line)) { // snprintf: a cut line returns its full length
         SendHiddenLine(gameClient, {line, static_cast<size_t>(len)});
     }
     g_lastBroadcastTick = GetTickCount64();
@@ -880,7 +882,7 @@ void BroadcastPortalClose(void* gameClient, uint64_t portalId, uint64_t ownerAcc
     if (!gameClient) return;
     char line[96]{};
     int len = portal::FormatPortalClose(line, sizeof(line), portalId, ownerAccount);
-    if (len > 0) {
+    if (len > 0 && static_cast<size_t>(len) < sizeof(line)) { // snprintf: a cut line returns its full length
         SendHiddenLine(gameClient, {line, static_cast<size_t>(len)});
     }
 }
@@ -2419,8 +2421,10 @@ void RunGameplayTick(void* app, std::vector<portal::PortalInstance>& outPortals,
     }
 }
 
+std::mutex g_frameLock;
 std::vector<portal::PortalInstance> g_framePortals;
 float g_framePx = 0.0f, g_framePy = 0.0f, g_framePz = 0.0f;
+float g_frameAnchor[3]{};
 char g_framePrompt[320]{};
 
 // Where a gameplay-tick exception came from: the code address as an offset into this DLL
@@ -2448,18 +2452,40 @@ int TickFault(EXCEPTION_POINTERS* info) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-void SafeLoopTick(void* app) {
-    g_castPadLiveTick = false;
+void RunGameplayTickGuard(void* app, std::vector<portal::PortalInstance>& portals,
+                          float& px, float& py, float& pz, char* prompt, size_t promptCap) {
     __try {
-        RunGameplayTick(app, g_framePortals, g_framePx, g_framePy, g_framePz,
-                        g_framePrompt, sizeof(g_framePrompt));
+        RunGameplayTick(app, portals, px, py, pz, prompt, promptCap);
     } __except (TickFault(GetExceptionInformation())) {
         Log("Town Portal: exception in gameplay tick");
+    }
+}
+
+void SafeLoopTick(void* app) {
+    g_castPadLiveTick = false;
+    std::vector<portal::PortalInstance> tickPortals;
+    float tickPx = 0.0f, tickPy = 0.0f, tickPz = 0.0f;
+    char tickPrompt[320]{};
+    {
+        std::lock_guard lock(g_frameLock);
+        tickPx = g_framePx;
+        tickPy = g_framePy;
+        tickPz = g_framePz;
+    }
+    RunGameplayTickGuard(app, tickPortals, tickPx, tickPy, tickPz, tickPrompt, sizeof(tickPrompt));
+    {
+        std::lock_guard lock(g_frameLock);
+        g_framePortals = std::move(tickPortals);
+        g_framePx = tickPx;
+        g_framePy = tickPy;
+        g_framePz = tickPz;
+        std::memcpy(g_frameAnchor, g_promptAnchor, sizeof(g_frameAnchor));
+        std::memcpy(g_framePrompt, tickPrompt, sizeof(g_framePrompt));
     }
     // No prompt this tick: E / Y go back to the game at once (they had been kept 250 ms after the prompt went,
     // so E pressed on a chest just turned to was lost: 2026-11-29 audit). Same for LB + Y when the tick left
     // before the cast keys (no world, paused).
-    if (!g_framePrompt[0]) g_portalPromptUntil = 0;
+    if (!tickPrompt[0]) g_portalPromptUntil = 0;
     if (!g_castPadLiveTick) g_castPadLiveUntil = 0;
 }
 
@@ -2475,22 +2501,40 @@ void LoopHook(void* app) {
     ++g_frame;
 }
 
-void SafePlayDraw() {
+void DrawHudFrameGuard(const std::vector<portal::PortalInstance>& portals,
+                       float px, float py, float pz, const float* anchor, const char* prompt) {
     __try {
         g_seenPlayFrame = g_frame;
         uint8_t* uiClient = GetUiClient();
         if (uiClient) {
             portal::render::DrawHudFrame(
                 uiClient,
-                g_framePortals,
+                portals,
                 portal::travel::LocalSteamAccount(),
-                g_framePx, g_framePy, g_framePz,
-                g_framePrompt,
-                g_promptAnchor[0], g_promptAnchor[1], g_promptAnchor[2], g_framePrompt[0] != 0);
+                px, py, pz,
+                prompt,
+                anchor[0], anchor[1], anchor[2], prompt[0] != 0);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Log("Town Portal: exception in HUD portal renderer");
     }
+}
+
+void SafePlayDraw() {
+    std::vector<portal::PortalInstance> portals;
+    float px = 0.0f, py = 0.0f, pz = 0.0f;
+    float anchor[3]{};
+    char prompt[320]{};
+    {
+        std::lock_guard lock(g_frameLock);
+        portals = g_framePortals;
+        px = g_framePx;
+        py = g_framePy;
+        pz = g_framePz;
+        std::memcpy(anchor, g_frameAnchor, sizeof(anchor));
+        std::memcpy(prompt, g_framePrompt, sizeof(prompt));
+    }
+    DrawHudFrameGuard(portals, px, py, pz, anchor, prompt);
 }
 
 void PlayHook(void* self) {
@@ -2505,18 +2549,23 @@ bool HotPrepare() {
     // Never retire a generation while its temporary snapshot view or queued
     // departure is in use. The caller can retry after travel has completed.
     if (g_departure.gate.Active() || g_arrival.since || portal::sceneprobe::SnapshotBusy()) return false;
-    if (!portal::water::Prepare()) return false; // this generation's spouts switch off first
-    portal::ambient::Stop();
+    if (!portal::travel::Prepare()) return false;
+    if (!portal::water::Prepare()) {
+        portal::travel::Resume();
+        return false; // this generation's spouts switch off first
+    }
     g_paused = true;
+    portal::ambient::Stop();
     RemoveKeyHook();
     portal::sharing::Stop();
     portal::homecache::Stop();
     portal::defaults::Stop();
     g_defaultPicture = {};
     portal::casting::Stop();
+    portal::markers::Clear();
     portal::render::ClearNotice();
     portal::render::ClearNativeEffects();
-    return portal::travel::Prepare();
+    return true;
 }
 
 bool HotReady() {
@@ -2728,7 +2777,7 @@ GREENEYE_MOD_START {
     portal::rules::AddPortalsKey(L"NoFun", portal::rules::kNoFunKey);
 
     if (serverSide) {
-        Log("Town Portals 2.0.7: server companion loaded");
+        Log("Town Portals 2.0.8: server companion loaded");
         return true;
     }
 
@@ -2783,7 +2832,7 @@ GREENEYE_MOD_START {
     portal::casting::Init(host);
     LogGraphicsAdapters();
 
-    Log("Town Portals 2.0.7: press T or LB+Y on a controller (OpenPortalKey in town-portal.ini) to open a portal to your Preferred Spawn Flame Altar");
+    Log("Town Portals 2.0.8: press T or LB+Y on a controller (OpenPortalKey in town-portal.ini) to open a portal to your Preferred Spawn Flame Altar");
     return true;
 }
 

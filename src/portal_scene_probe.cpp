@@ -23,13 +23,26 @@
 #include <intrin.h>
 #include <dxgi.h>
 #include <shlobj.h>
-#pragma comment(lib,"dxgi.lib")
 #include "portal_native_signatures.h"
 #include "layout_table.h"
 #include "portal_game_layout.h"
 
 namespace portal::sceneprobe {
 namespace {
+#ifdef TOWN_PORTAL_DEV
+inline bool DevFlagExists(const wchar_t* path) { return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES; }
+inline FILE* DevOpenA(const char* path, const char* mode) { return std::fopen(path, mode); }
+inline FILE* DevOpenW(const wchar_t* path, const wchar_t* mode) { return _wfopen(path, mode); }
+inline HANDLE DevCreateW(const wchar_t* path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD flags, HANDLE tmpl) {
+    return CreateFileW(path, access, share, sa, disp, flags, tmpl);
+}
+#else
+inline constexpr bool DevFlagExists(const wchar_t*) { return false; }
+inline FILE* DevOpenA(const char*, const char*) { return nullptr; }
+inline FILE* DevOpenW(const wchar_t*, const wchar_t*) { return nullptr; }
+inline HANDLE DevCreateW(const wchar_t*, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE) { return INVALID_HANDLE_VALUE; }
+#endif
+void* g_waterDepthPipeline{};uint32_t g_waterDepthHash{};
 using RenderFn=void* (*)(void*,void*,void*,void*,void*);
 RenderFn g_next{};
 using ProjectionDescFn=void* (*)(void*,const void*,float);
@@ -280,7 +293,7 @@ int TargetFault(EXCEPTION_POINTERS* info) {
         else RtlVirtualUnwind(UNW_FLAG_NHANDLER,imageBase,cursor.Rip,entry,&cursor,&handler,&establisher,nullptr);
     }
     length+=std::snprintf(report+length,sizeof(report)-length,"]}");
-    HANDLE file=CreateFileW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\native-render-fault.json",GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,0,nullptr);
+    HANDLE file=DevCreateW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\native-render-fault.json",GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,0,nullptr);
     if(file!=INVALID_HANDLE_VALUE){DWORD written{};WriteFile(file,report,length,&written,nullptr);CloseHandle(file);}
     ReleaseGraphicsLockAfterFault();
     ReleaseRenderMemoryLockAfterFault(inAllocator);
@@ -329,7 +342,7 @@ const Snapshot* LiveSnapshot(const PortalInstance& p,bool field,uint64_t now) {
     // and held as a still it showed in shreds from anywhere else; the end's parallax snapshot,
     // taken from the live camera itself (FarShot), shows instead. tools/live.keep, dev, holds it.)
     static uint64_t checked=0;static bool nokeep=true;
-    if(now-checked>1000){checked=now;nokeep=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/live.keep")==INVALID_FILE_ATTRIBUTES;}
+    if(now-checked>1000){checked=now;nokeep=!DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/live.keep");}
     for(const LiveView* l:{&g_liveView,&g_liveView2})
         if(l->snapshot.valid&&l->ready&&l->portalId==p.portalId&&l->field==field&&now-std::min(now,l->snapshot.tick)<=(nokeep?400u:600000u))return &l->snapshot;
     return nullptr;
@@ -344,7 +357,7 @@ std::atomic<bool> g_liveUnavailable{false};
 int LiveViewSetting();
 bool LiveOnly(uint64_t now) {
     static uint64_t checked=0;static bool stills=false;
-    if(now-checked>1000){checked=now;stills=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/live.stills")!=INVALID_FILE_ATTRIBUTES;}
+    if(now-checked>1000){checked=now;stills=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/live.stills");}
     // Whenever the live view is on at all (not only once a portal has asked for it: its first
     // frames showed the default picture plain, user 2026-11-10).
     return !stills&&LiveAuto(now)&&g_target&&!g_target->error;
@@ -499,9 +512,9 @@ void ApplyOwnedSize(bool live) {
     static uint64_t checked=0;
     if(const uint64_t now=GetTickCount64();now-checked>1000){
         checked=now;
-        o.fixed=GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\owned.fixed")!=INVALID_FILE_ATTRIBUTES;
+        o.fixed=DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\owned.fixed");
         o.forcedWidth=o.forcedHeight=0;
-        if(FILE* f=_wfopen(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\owned.size",L"r")){
+        if(FILE* f=DevOpenW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\owned.size",L"r")){
             unsigned w=0,h=0;
             if(std::fscanf(f,"%u %u",&w,&h)==2&&w>=64&&h>=64&&w<=kOwnedWidth&&h<=kOwnedHeight){o.forcedWidth=w&~1u;o.forcedHeight=h&~1u;}
             std::fclose(f);
@@ -616,11 +629,11 @@ void* EffectTickHook(void* out,uint8_t* viewPart,void* scope,void* viewParameter
     if(lease&&viewParameters){   // Dev: tools/fx.params -> both views' tick parameters, once each.
         static uint64_t checked=0;static int want=0;
         const uint64_t now=GetTickCount64();
-        if(!want&&now-checked>1000){checked=now;if(GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/fx.params")!=INVALID_FILE_ATTRIBUTES){DeleteFileW(L"C:/Mods/Enshrouded/TownPortal/tools/fx.params");want=3;}}
+        if(!want&&now-checked>1000){checked=now;if(DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/fx.params")){DeleteFileW(L"C:/Mods/Enshrouded/TownPortal/tools/fx.params");want=3;}}
         const int bit=g_ownedAspectNow>0?1:2;
         if((want&bit)&&!IsBadReadPtr(viewParameters,0x7c0)){
             want&=~bit;
-            if(FILE* f=std::fopen("C:/Mods/Enshrouded/TownPortal/tools/fx-params.txt",bit==1?"w":"a")){
+            if(FILE* f=DevOpenA("C:/Mods/Enshrouded/TownPortal/tools/fx-params.txt",bit==1?"w":"a")){
                 std::fprintf(f,"%s part %p params %p:",bit==1?"far":"player",static_cast<void*>(viewPart),viewParameters);
                 for(size_t o=0;o<0x7c0;o+=4)std::fprintf(f," %08x",At<uint32_t>(viewParameters,o));
                 std::fprintf(f,"%c",10);std::fclose(f);
@@ -631,7 +644,7 @@ void* EffectTickHook(void* out,uint8_t* viewPart,void* scope,void* viewParameter
         // Dev: tools/fx.noplayer leaves the player's own effect tick out (do the far view's
         // pieces come right when nothing else writes the shared lists in the frame?).
         static uint64_t checked=0;static bool none=false;
-        if(const uint64_t now=GetTickCount64();now-checked>500){checked=now;none=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/fx.noplayer")!=INVALID_FILE_ATTRIBUTES;}
+        if(const uint64_t now=GetTickCount64();now-checked>500){checked=now;none=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/fx.noplayer");}
         if(none&&out){std::memset(out,0,16);return out;}
     }
     if(lease&&viewPart){   // Dev: how often each view's effect step finds a time step queued (system +0x838).
@@ -674,7 +687,7 @@ void* EffectTickHook(void* out,uint8_t* viewPart,void* scope,void* viewParameter
         static uint64_t checked=0;static int planes=0;
         if(const uint64_t now=GetTickCount64();now-checked>500){
             checked=now;planes=0;
-            if(FILE* f=std::fopen("C:/Mods/Enshrouded/TownPortal/tools/fx.noplanes","r")){const int c=std::fgetc(f);planes=c=='-'?-1:1;std::fclose(f);}
+            if(FILE* f=DevOpenA("C:/Mods/Enshrouded/TownPortal/tools/fx.noplanes","r")){const int c=std::fgetc(f);planes=c=='-'?-1:1;std::fclose(f);}
         }
         if(planes)for(int i=0;i<5;++i){
             float* plane=&At<float>(viewParameters,0x40+i*0x10);
@@ -686,7 +699,7 @@ void* EffectTickHook(void* out,uint8_t* viewPart,void* scope,void* viewParameter
     if(!g_fxPrivate||!g_tableFill||!viewPart||!g_target||!g_target->view)return g_effectTick(out,viewPart,scope,viewParameters);
     static uint64_t checked=0;static bool off=false;
     if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;off=true;g_fxPrivateMode=0;
-        if(FILE* file=_wfopen(L"C:/Mods/Enshrouded/TownPortal/tools/fx.private.on",L"r")){
+        if(FILE* file=DevOpenW(L"C:/Mods/Enshrouded/TownPortal/tools/fx.private.on",L"r")){
             unsigned m=0;if(std::fscanf(file,"%u",&m)==1&&m){g_fxPrivateMode=m;off=false;}
             std::fclose(file);
         }
@@ -706,7 +719,7 @@ void TableFillHook(void* scope,void* buffer,uint64_t offset,uint64_t size,uint32
     if(lease&&g_ownedAspectNow<=0&&g_ownedEffectsTicked){
         g_ownedEffectsTicked=false;
         static uint64_t checked=0;static bool wipe=false;
-        if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;wipe=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/vfx.wipe")!=INVALID_FILE_ATTRIBUTES;}
+        if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;wipe=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/vfx.wipe");}
         if(!wipe){++g_tableWipesSkipped;return;}
     }
     ++g_tableWipes;
@@ -780,7 +793,7 @@ void RestoreGoneTree() {
 void UpdateGoneTree() {
     if(!g_goneTree||!g_target->view)return;
     static uint64_t checked=0;static bool on=false;
-    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;on=GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\tree.gone")!=INVALID_FILE_ATTRIBUTES;}
+    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;on=DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\tree.gone");}
     auto* scene=At<uint8_t*>(g_target->view,kViewModels);
     if(on&&scene&&!g_goneTree->tree&&At<void*>(scene,0xa80)){
         g_goneTree->scene=scene;g_goneTree->tree=At<void*>(scene,0xa80);
@@ -940,7 +953,7 @@ PoolAnswer* PoolAllocHook(void* self,PoolAnswer* answer,uint64_t size,uint64_t a
 }
 void EnsurePoolHook() {
     static uint64_t checked=0;
-    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;g_poolOff=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/pool.off")!=INVALID_FILE_ATTRIBUTES;}
+    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;g_poolOff=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/pool.off");}
 }
 // The game's volumetric fog keeps ONE pool of density tiles for all scenes: 24 x 24 x 16 =
 // 9216 (constants in the renderer's create, FUN_140101ea0; the atlas is made by
@@ -954,7 +967,7 @@ FogAtlasFn g_fogAtlas{};
 bool g_fogTilesRaised{};
 void* FogAtlasHook(void* atlas,uint8_t* description) {
     if(description&&At<uint32_t>(description,0x20)==24&&At<uint32_t>(description,0x24)==24&&At<uint32_t>(description,0x28)==16
-       &&GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/fogtiles.off")==INVALID_FILE_ATTRIBUTES){
+       &&!DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/fogtiles.off")){
         At<uint32_t>(description,0x20)=32;At<uint32_t>(description,0x24)=32;
         g_fogTilesRaised=true;
         greeneye::Host()->log("Town Portal: volumetric fog tile pool raised from 9216 to 16384 (room for the far view's fog)");
@@ -973,7 +986,7 @@ using TaskSystemCreateFn=void*(*)(void* allocator,uint8_t* description);
 TaskSystemCreateFn g_taskSystemCreate{};
 void* TaskSystemCreateHook(void* allocator,uint8_t* description) {
     if(description&&At<uint32_t>(description,0x20)>=16&&At<uint32_t>(description,0x20)<48
-       &&GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/queues.off")==INVALID_FILE_ATTRIBUTES){
+       &&!DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/queues.off")){
         char line[140]{};
         std::snprintf(line,sizeof(line),"Town Portal: the game's task queues raised from %u to 48 (room for the live view on a hosted world)",At<uint32_t>(description,0x20));
         At<uint32_t>(description,0x20)=48;
@@ -988,7 +1001,7 @@ void* BrickTreeCreateHook(void* allocator,void* parameters) {
     greeneye::Lease lease;
     // Dev: tools\tree.shared leaves the second camera without a tree of its own (as before
     // 2026-11-09 18:20), to compare.
-    if(lease&&g_creatingOwned&&GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\tree.shared")==INVALID_FILE_ATTRIBUTES){
+    if(lease&&g_creatingOwned&&!DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\tree.shared")){
         if(auto* own=EnsureTreeAllocator()){
             void* tree=g_brickTreeCreate(own,parameters);
             char line[200]{};
@@ -1060,20 +1073,20 @@ void CreateOwnedViewBody(void* scene) {
         char line[100]{};std::snprintf(line,sizeof(line),"Town Portal: live view quality: %s",liveQuality==2?"Fast":liveQuality==1?"Balanced":"Full");
         greeneye::Host()->log(line);
     }
-    bool farWater=liveQuality==0&&GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/water.off")==INVALID_FILE_ATTRIBUTES;
+    bool farWater=liveQuality==0&&!DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/water.off");
     At<uint32_t>(description,4)=(At<uint32_t>(description,4)|0x100)&~0x80u;
     if(farWater)At<uint32_t>(description,4)|=0x80u;
     // Dev test: tools\water.tree keeps the water brick tree (create flag 0x80).
-    if(GetFileAttributesW(L"C:\Mods\Enshrouded\TownPortal\tools\water.tree")!=INVALID_FILE_ATTRIBUTES)
+    if(DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/water.tree"))
         At<uint32_t>(description,4)|=0x80u;
     // Dev: tools/create.clear holds a hex mask of scene create flags to leave out (bit 0
     // MaterialBaking, 1 DetailScattering, 2 Weather, 3 Cloth, 4 ChainSystem, 5 Fog3, 6 BrickTree,
     // 7 WaterBrickTree, 8 DynamicDisplaySize).
-    if(FILE* f=std::fopen("C:/Mods/Enshrouded/TownPortal/tools/create.set","r")){
+    if(FILE* f=DevOpenA("C:/Mods/Enshrouded/TownPortal/tools/create.set","r")){
         unsigned set=0;if(std::fscanf(f,"%x",&set)==1)At<uint32_t>(description,4)|=set;
         std::fclose(f);
     }
-    if(FILE* f=std::fopen("C:/Mods/Enshrouded/TownPortal/tools/create.clear","r")){
+    if(FILE* f=DevOpenA("C:/Mods/Enshrouded/TownPortal/tools/create.clear","r")){
         unsigned clear=0;if(std::fscanf(f,"%x",&clear)==1)At<uint32_t>(description,4)&=~clear;
         std::fclose(f);
     }
@@ -1107,7 +1120,7 @@ void CreateOwnedViewBody(void* scene) {
     // while stonework looked painted; without it blades and stones are crisp (2026-11-10; the
     // frame is at twice the player's pixel density, which the player's upscaler smooths).
     // tools/taa.on (dev) keeps it. (Bit 21 is GpuBvh: without it shade has no bounced light.)
-    if(GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/taa.on")==INVALID_FILE_ATTRIBUTES)
+    if(!DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/taa.on"))
         At<uint32_t>(description,0x40)&=~0x00100000u;
     // Without the view's fog (Fog, public bit 3): with it no flame, spark, smoke or spell effect
     // showed in the far view. Their pieces were simulated and handed over for drawing (the far
@@ -1118,20 +1131,20 @@ void CreateOwnedViewBody(void* scene) {
     // distance haze of its own. tools/fog.on (dev) keeps the feature.
     // (Since the effects are drawn without fog, VfxPassCall, the view keeps its fog: with it come
     // the sky and the haze. tools/fog.off, dev, leaves it out as before; without the hooks too.)
-    if(!g_vfxPassAll||GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/fog.off")!=INVALID_FILE_ATTRIBUTES)
+    if(!g_vfxPassAll||DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/fog.off"))
         At<uint32_t>(description,0x40)&=~0x00000008u;
     // NOT the player's own feature set: with it the view runs the player's upscaler (DLSS), which
     // gave a sharp far side, but the game has one DLSS history for all views, and the second
     // camera's frames ghosted over the player's whole screen (2026-11-09). tools\features.player
     // (dev) still tries it, without Water (bit 23).
-    if(GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\features.player")!=INVALID_FILE_ATTRIBUTES)
+    if(DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\features.player"))
         At<uint32_t>(description,0x40)=worldFeatures&~0x00800000u;
     // Dev: tools\features.set holds a hex mask of feature bits to add to the second camera
     // (read once at creation), to find what the player's own view has that this one lacks
     // (grass, 2026-11-09). The log names the player's view's own mask.
     {
         unsigned add=0;
-        if(FILE* f=_wfopen(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\features.set",L"r")){
+        if(FILE* f=DevOpenW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\features.set",L"r")){
             if(std::fscanf(f,"%x",&add)!=1)add=0;
             std::fclose(f);
         }
@@ -1144,11 +1157,11 @@ void CreateOwnedViewBody(void* scene) {
     // Dev: tools\occlusion.disabled leaves occlusion culling out (the terrain then draws black,
     // see above). It was left out for a while because blocks of the far place went missing
     // from frame to frame when the view was re-aimed at 30 frames a second (2026-11-09).
-    if(GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\occlusion.disabled")!=INVALID_FILE_ATTRIBUTES)
+    if(DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\occlusion.disabled"))
         At<uint32_t>(description,0x40)&=~1u;
     // Dev: tools\features.clear holds a hex mask of feature bits to leave out of the second
     // camera (read once at creation), to find which one draws something wrongly.
-    if(FILE* f=_wfopen(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\features.clear",L"r")){
+    if(FILE* f=DevOpenW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\features.clear",L"r")){
         unsigned clear=0;
         if(std::fscanf(f,"%x",&clear)==1){
             At<uint32_t>(description,0x40)&=~clear;
@@ -1159,7 +1172,7 @@ void CreateOwnedViewBody(void* scene) {
         std::fclose(f);
     }
     // DynamicResolution (bit 29): the second camera's frame size follows the opening (RenderScaleHook).
-    if(g_renderScale&&GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\owned.fixed")==INVALID_FILE_ATTRIBUTES)
+    if(g_renderScale&&!DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\owned.fixed"))
         At<uint32_t>(description,0x40)|=0x20000000u;
     At<uint32_t>(description,0x4c)=kOwnedWidth;At<uint32_t>(description,0x50)=kOwnedHeight;
     At<float>(description,0x54)=1.0f; // Match output: avoid a globally aliased resolution intermediate.
@@ -1282,7 +1295,7 @@ void ProcessTargetRequest(void* scene,uint32_t action) {
             if(action==12){
                 g_displayProbeUntil=GetTickCount64()+600000;g_probePoseValid=false; // ten minutes
                 // Development-only A/B switch, read once per explicit MCP probe.
-                const bool clip=GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\exit-clip.disabled")==INVALID_FILE_ATTRIBUTES;
+                const bool clip=!DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\exit-clip.disabled");
                 g_forceCameraCut=g_forceCameraCut||clip!=g_exitClipEnabled;g_exitClipEnabled=clip;
             }
         }
@@ -1335,24 +1348,33 @@ int LiveViewAuto() {
     static int choice=-2;
     if(choice!=-2)return choice;
     uint32_t vendor=0;uint64_t memory=0;
-    IDXGIFactory1* factory=nullptr;
-    if(SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),reinterpret_cast<void**>(&factory)))){
-        IDXGIAdapter1* adapter=nullptr;
-        for(UINT i=0;i<8&&factory->EnumAdapters1(i,&adapter)!=DXGI_ERROR_NOT_FOUND;++i){
-            DXGI_ADAPTER_DESC1 desc{};
-            if(SUCCEEDED(adapter->GetDesc1(&desc))&&!(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)&&desc.DedicatedVideoMemory>memory){
-                memory=desc.DedicatedVideoMemory;vendor=desc.VendorId;
+    if(HMODULE dxgi=LoadLibraryW(L"dxgi.dll")){
+        using CreateFactoryFn=HRESULT(WINAPI*)(REFIID,void**);
+        IDXGIFactory1* factory=nullptr;
+        auto create=reinterpret_cast<CreateFactoryFn>(GetProcAddress(dxgi,"CreateDXGIFactory1"));
+        if(create&&SUCCEEDED(create(__uuidof(IDXGIFactory1),reinterpret_cast<void**>(&factory)))){
+            IDXGIAdapter1* adapter=nullptr;
+            for(UINT i=0;i<8&&factory->EnumAdapters1(i,&adapter)!=DXGI_ERROR_NOT_FOUND;++i){
+                DXGI_ADAPTER_DESC1 desc{};
+                if(SUCCEEDED(adapter->GetDesc1(&desc))&&!(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)&&desc.DedicatedVideoMemory>memory){
+                    memory=desc.DedicatedVideoMemory;vendor=desc.VendorId;
+                }
+                adapter->Release();
             }
-            adapter->Release();
+            factory->Release();
         }
-        factory->Release();
+        FreeLibrary(dxgi);
     }
     std::string preset;
     {
         PWSTR games=nullptr;std::string text;
         if(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_SavedGames,0,nullptr,&games))){
             const std::wstring path=std::wstring(games)+L"\\keen games\\Enshrouded\\local_settings.json";
-            if(FILE* f=_wfopen(path.c_str(),L"rb")){text.resize(65536);text.resize(std::fread(text.data(),1,text.size(),f));std::fclose(f);}
+            if(FILE* f=_wfopen(path.c_str(),L"rb")){
+                char chunk[16384];
+                for(size_t n;(n=std::fread(chunk,1,sizeof(chunk),f))>0;)text.append(chunk,n);
+                std::fclose(f);
+            }
             CoTaskMemFree(games);
         }
         const size_t at=text.find("\"preset\"");
@@ -1517,7 +1539,7 @@ void LiveLifecycle(void* scene) {
                     // resolution for everything, 2 ideal, 3 balanced, 4 adaptive = the default),
                     // to see whether the far view's blobby leaves are unloaded texture detail.
                     static int applied=-1;int want=-1;
-                    if(FILE* f=_wfopen(L"C:/Mods/Enshrouded/TownPortal/tools/tex.algorithm",L"r")){
+                    if(FILE* f=DevOpenW(L"C:/Mods/Enshrouded/TownPortal/tools/tex.algorithm",L"r")){
                         if(std::fscanf(f,"%d",&want)!=1||want<0||want>4)want=-1;
                         std::fclose(f);
                     }
@@ -1565,7 +1587,7 @@ void LiveLifecycle(void* scene) {
                         }
                     } __except(EXCEPTION_EXECUTE_HANDLER) {}
                     text[n++]=10;
-                    HANDLE f=CreateFileW(L"C:/Mods/Enshrouded/TownPortal/tools/scene-counts.txt",FILE_APPEND_DATA,FILE_SHARE_READ,nullptr,OPEN_ALWAYS,0,nullptr);
+                    HANDLE f=DevCreateW(L"C:/Mods/Enshrouded/TownPortal/tools/scene-counts.txt",FILE_APPEND_DATA,FILE_SHARE_READ,nullptr,OPEN_ALWAYS,0,nullptr);
                     if(f!=INVALID_HANDLE_VALUE){DWORD wrote{};WriteFile(f,text,DWORD(n),&wrote,nullptr);CloseHandle(f);}
                 }
                 // Dev: the model-effect volumes (scene +0x9f8, drawn by the fog pass from the
@@ -1925,7 +1947,7 @@ void RenderWithExitPlane(void* result,void* context,void* input,void* target,
             static uint64_t obliqueChecked=0;static bool oblique=false;
             if(const uint64_t now=GetTickCount64();now-obliqueChecked>1000){
                 obliqueChecked=now;
-                oblique=GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\exit-clip.oblique")!=INVALID_FILE_ATTRIBUTES;
+                oblique=DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\exit-clip.oblique");
             }
             if(!oblique){
                 float fov=1.f;std::memcpy(&fov,mapped+0x78,sizeof(fov));
@@ -1967,7 +1989,7 @@ void RenderWithExitPlane(void* result,void* context,void* input,void* target,
         // view never showed one (2026-11-10). tools/near.matrix (dev) keeps the old way.
         uint8_t withNear[0x420];
         const uint8_t* pose=mapped;
-        if(g_clipScope.nearDistance>0&&GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/near.matrix")==INVALID_FILE_ATTRIBUTES){
+        if(g_clipScope.nearDistance>0&&!DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/near.matrix")){
             std::memcpy(withNear,mapped,sizeof(withNear));
             float nearNow=0,farNow=0;std::memcpy(&nearNow,withNear+0x70,4);std::memcpy(&farNow,withNear+0x74,4);
             if(std::isfinite(nearNow)&&nearNow>0&&nearNow<1.f&&farNow>g_clipScope.nearDistance*4.f){
@@ -2172,7 +2194,7 @@ void RefreshDestinationTerrain() {
             }
             // Dev test: tools\state6d copies the player's view state byte +0x6d (1 there, 0 here)
             // to the second camera's, to see what it switches.
-            if(false&&worldState&&GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\state6d")!=INVALID_FILE_ATTRIBUTES) // dev; +0x6d unverified since 2026-12-01
+            if(false&&worldState&&DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\state6d")) // dev; +0x6d unverified since 2026-12-01
                 At<uint8_t>(state,0x6d)=At<uint8_t>(worldState,0x6d);
             for(int who=0;who<2;++who){
                 auto* st=who?worldState:static_cast<uint8_t*>(state);
@@ -2314,7 +2336,7 @@ uint64_t g_paramCopies{};
 void FollowInstanceParams(uint8_t* ownedScene,uint32_t ownedHandle,const uint8_t* original) {
     if(!g_instanceMark||!ownedHandle)return;
     static uint64_t checked=0;static bool off=false;
-    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;off=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/params.off")!=INVALID_FILE_ATTRIBUTES;}
+    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;off=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/params.off");}
     if(off)return;
     const uint32_t index=ownedHandle&0xffffff;
     auto* instances=At<uint8_t*>(ownedScene,0x1b0);
@@ -2379,7 +2401,7 @@ void SyncOwnedActors() {
     if(!source||!owned||!g_sceneReady(owned))return;
     static uint64_t checked=0;static bool disabled=false;
     const uint64_t now=GetTickCount64();
-    if(now-checked>1000){checked=now;disabled=GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\actors.disabled")!=INVALID_FILE_ATTRIBUTES;g_clothTwins=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/cloth.off")==INVALID_FILE_ATTRIBUTES;}
+    if(now-checked>1000){checked=now;disabled=DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\actors.disabled");g_clothTwins=!DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/cloth.off");}
     const auto capacity=At<uint64_t>(source,0x1d0);
     auto* generations=At<uint8_t*>(source,0x1c8);
     auto* instances=At<uint8_t*>(source,0x1b0);
@@ -2395,9 +2417,9 @@ void SyncOwnedActors() {
         static uint64_t dumpChecked=0;
         if(now-dumpChecked>2000){
             dumpChecked=now;
-            if(GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/actor.dump")!=INVALID_FILE_ATTRIBUTES){
+            if(DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/actor.dump")){
                 DeleteFileW(L"C:/Mods/Enshrouded/TownPortal/tools/actor.dump");
-                if(FILE* f=std::fopen("C:/Mods/Enshrouded/TownPortal/tools/actor-dump.txt","w")){
+                if(FILE* f=DevOpenA("C:/Mods/Enshrouded/TownPortal/tools/actor-dump.txt","w")){
                     auto* ownInstances=At<uint8_t*>(owned,0x1b0);
                     for(auto& a:g_actors->records)if(a.ownedGroup)for(uint32_t i=0;i<a.parts;++i){
                         const uint32_t si=a.part[i].source&0xffffff,oi=a.part[i].owned&0xffffff;
@@ -2631,7 +2653,7 @@ void SyncOwnedPlants(uint8_t* source,uint8_t* owned) {
     const uint64_t now=GetTickCount64();
     if(now<next)return;
     next=now+500;
-    if(now-checked>1000){checked=now;off=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/plants.off")!=INVALID_FILE_ATTRIBUTES;}
+    if(now-checked>1000){checked=now;off=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/plants.off");}
     if(off)return;
     auto* from=At<uint8_t*>(source,0xa90);auto* to=At<uint8_t*>(owned,0xa90);
     if(!from||!to||from==to)return;
@@ -2716,7 +2738,7 @@ void SyncOwnedEffects() {
     const uint64_t now=GetTickCount64();
     if(now<next)return;
     next=now; // every frame: effects that move (a wand's flame) follow at once
-    if(now-checked>1000){checked=now;disabled=GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\effects.disabled")!=INVALID_FILE_ATTRIBUTES;}
+    if(now-checked>1000){checked=now;disabled=DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\effects.disabled");}
     auto* sourceScene=At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),kViewModels);
     auto* ownedScene=At<uint8_t*>(g_target->view,kViewModels);
     if(!sourceScene||!ownedScene)return;
@@ -2730,7 +2752,7 @@ void SyncOwnedEffects() {
         static uint8_t* seeded=nullptr;
         if(seeded!=owned){
             seeded=owned;
-            if(GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/fx.seed.off")==INVALID_FILE_ATTRIBUTES){
+            if(!DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/fx.seed.off")){
                 At<uint32_t>(owned,0x10)^=0x9e3779b9u;At<uint32_t>(owned,0x14)^=0x7f4a7c15u;
                 greeneye::Host()->log("Town Portal: live view: the far scene's effects get random numbers of their own");
             }
@@ -2786,7 +2808,7 @@ void SyncOwnedEffects() {
             // compares, writes and marks the effect for upload). Written straight into the entry,
             // a moved effect (the flame of a wand in the hand) was not uploaded and trailed
             // behind (2026-11-10). tools/fx.memcpy (dev) writes straight as before.
-            if(GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/fx.memcpy")==INVALID_FILE_ATTRIBUTES){
+            if(!DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/fx.memcpy")){
                 // (found by signature at startup: the fixed 11-02 addresses no longer matched on 12-01, so
                 // every twin was written straight and moving effects stood still)
                 if(g_effectPlace&&g_effectSettings){
@@ -2813,7 +2835,7 @@ void SyncOwnedEffects() {
         if(now-fileAt>5000){
             fileAt=now;
             {   // Dev: every running effect of both scenes into tools\effects-all.txt.
-                if(HANDLE f=CreateFileW(L"C:/Mods/Enshrouded/TownPortal/tools/effects-all.txt",GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,0,nullptr);f!=INVALID_HANDLE_VALUE){
+                if(HANDLE f=DevCreateW(L"C:/Mods/Enshrouded/TownPortal/tools/effects-all.txt",GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,0,nullptr);f!=INVALID_HANDLE_VALUE){
                     for(int who=0;who<2;++who){
                         auto* sys=who?owned:source;
                         const uint64_t c2=At<uint64_t>(sys,0x58);auto* a2=At<uint8_t*>(sys,0x60);uint32_t w2=0;
@@ -2983,7 +3005,7 @@ void SyncOwnedInstances() {
     {   // Dev test (2026-11-22, GPU hangs in WorldSdfCombineSdfInstances): tools/mirrors.off
         // makes no world-object copies in the far scene, near or remembered.
         static uint64_t checked=0;static bool off=false;
-        if(g_mirrors->tick-checked>1000){checked=g_mirrors->tick;off=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/mirrors.off")!=INVALID_FILE_ATTRIBUTES;}
+        if(g_mirrors->tick-checked>1000){checked=g_mirrors->tick;off=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/mirrors.off");}
         if(off)return;
     }
     auto* source=At<uint8_t*>(reinterpret_cast<void*>(g_world->scene),kViewModels);
@@ -3052,6 +3074,7 @@ void SyncOwnedInstances() {
     }
     // Dev: what each model scene holds (every 15 s): active instances, how many with a model,
     // skinned, without a model; and the first one without a model in full (terrain pieces?).
+#ifdef TOWN_PORTAL_DEV
     {
         static uint64_t counted=0;
         if(const uint64_t now=GetTickCount64();now-counted>15000){
@@ -3300,6 +3323,7 @@ void SyncOwnedInstances() {
             }
         }
     }
+#endif
     // A far place. The second camera's own scene holds the world as it was made (its trees,
     // rocks and ruins), not what players changed: a tree someone felled is back, their crates
     // are missing. Where the player has been this session the remembered objects say what really
@@ -3696,7 +3720,7 @@ void FarTexturesCollect(uint8_t* ownedScene) {
     if(now-g_farTextures.collectedAt.load()<1000)return;
     g_farTextures.collectedAt.store(now);
     float mip=0.f;
-    if(FILE* f=_wfopen(L"C:/Mods/Enshrouded/TownPortal/tools/far.mips",L"r")){
+    if(FILE* f=DevOpenW(L"C:/Mods/Enshrouded/TownPortal/tools/far.mips",L"r")){
         char text[16]{};
         if(std::fgets(text,sizeof(text),f)){if(!std::strncmp(text,"off",3))mip=-1.f;else mip=std::clamp(float(std::atof(text)),0.f,15.f);}
         std::fclose(f);
@@ -3704,7 +3728,7 @@ void FarTexturesCollect(uint8_t* ownedScene) {
     g_farTextures.mip.store(mip);
     {
         float floorMip=-1.f;
-        if(FILE* f=_wfopen(L"C:/Mods/Enshrouded/TownPortal/tools/far.floor",L"r")){
+        if(FILE* f=DevOpenW(L"C:/Mods/Enshrouded/TownPortal/tools/far.floor",L"r")){
             if(std::fscanf(f,"%f",&floorMip)!=1||floorMip<0.f||floorMip>12.f)floorMip=-1.f;
             std::fclose(f);
         }
@@ -3714,7 +3738,7 @@ void FarTexturesCollect(uint8_t* ownedScene) {
             g_farTextures.floorReach.store(reach);
             if(reach<=g_farTextures.solverCount.load()+300u){
                 char text[64]{};const int n=std::snprintf(text,sizeof(text),"%u of %u at mip %.1f%c",reach,g_farTextures.solverCount.load(),floorMip,10);
-                HANDLE f=CreateFileW(L"C:/Mods/Enshrouded/TownPortal/tools/far-floor.txt",GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,0,nullptr);
+                HANDLE f=DevCreateW(L"C:/Mods/Enshrouded/TownPortal/tools/far-floor.txt",GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,0,nullptr);
                 if(f!=INVALID_HANDLE_VALUE){DWORD wrote{};WriteFile(f,text,DWORD(n),&wrote,nullptr);FlushFileBuffers(f);CloseHandle(f);}
             }
         }
@@ -3722,7 +3746,7 @@ void FarTexturesCollect(uint8_t* ownedScene) {
     }
     {
         unsigned first=0,last=0;
-        if(FILE* f=_wfopen(L"C:/Mods/Enshrouded/TownPortal/tools/far.range",L"r")){
+        if(FILE* f=DevOpenW(L"C:/Mods/Enshrouded/TownPortal/tools/far.range",L"r")){
             if(std::fscanf(f,"%u %u",&first,&last)!=2||last<first){first=0;last=0;}
             std::fclose(f);
         }
@@ -3755,14 +3779,14 @@ void FarMipsApply(uint8_t** task) {
             // reported as sampled (wanted under 16), before the far view's own wishes go in.
             static uint64_t wroteAt=0;
             const uint64_t tick=GetTickCount64();
-            if(wanted&&tick-wroteAt>2000&&GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/tex.log")!=INVALID_FILE_ATTRIBUTES){
+            if(wanted&&tick-wroteAt>2000&&DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/tex.log")){
                 wroteAt=tick;
                 static char text[400000];
                 int n=std::snprintf(text,sizeof(text),"%llu",tick);
                 for(uint32_t i=0;i<most&&i<65536&&n<int(sizeof(text))-24;++i)
                     if(wanted[i]<15.5f)n+=std::snprintf(text+n,sizeof(text)-n," %x:%d",i,int(wanted[i]));
                 text[n++]=10;
-                HANDLE f=CreateFileW(L"C:/Mods/Enshrouded/TownPortal/tools/tex-wanted.txt",FILE_APPEND_DATA,FILE_SHARE_READ,nullptr,OPEN_ALWAYS,0,nullptr);
+                HANDLE f=DevCreateW(L"C:/Mods/Enshrouded/TownPortal/tools/tex-wanted.txt",FILE_APPEND_DATA,FILE_SHARE_READ,nullptr,OPEN_ALWAYS,0,nullptr);
                 if(f!=INVALID_HANDLE_VALUE){DWORD wrote{};WriteFile(f,text,DWORD(n),&wrote,nullptr);CloseHandle(f);}
             }
         }
@@ -3832,7 +3856,7 @@ void TickOwned(const void* description) {
             static uint64_t checked=0;static unsigned extra=0;
             if(const uint64_t now=GetTickCount64();now-checked>1000){
                 checked=now;extra=0;
-                if(FILE* f=_wfopen(L"C:/Mods/Enshrouded/TownPortal/tools/tree.ticks",L"r")){
+                if(FILE* f=DevOpenW(L"C:/Mods/Enshrouded/TownPortal/tools/tree.ticks",L"r")){
                     if(std::fscanf(f,"%u",&extra)!=1||extra>16)extra=0;
                     std::fclose(f);
                 }
@@ -3908,7 +3932,7 @@ void SceneTickHook(void* scene,const void* description) {
         // frame finds the other half next time, without its entries, and its flame stood
         // frozen as flat shapes, 2026-11-10. tools/live.skip (dev) brings the skipping back.)
         static uint64_t skipChecked=0;static bool skipping=false;
-        if(now-skipChecked>1000){skipChecked=now;skipping=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/live.skip")!=INVALID_FILE_ATTRIBUTES;}
+        if(now-skipChecked>1000){skipChecked=now;skipping=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/live.skip");}
         const uint32_t every=g_liveEveryMs.load()||!skipping?1u:coverage<0.012f?3u:coverage<0.05f?2u:1u;
         if(now-g_gameplayHudTick.load()<250&&(now<g_liveUntil||now<g_displayProbeUntil)&&now-g_ownedRenderTick>=(now<g_liveUntil?g_liveEveryMs.load():100u)&&g_world->ownedBound&&
            (frame%every==0||now>=g_liveUntil))
@@ -3944,7 +3968,7 @@ bool OwnedTreeReady() {
         // game's own course); the controller still raises it when the pools fill (95%).
         // Measured 2026-11-10: data settled after 2 to 4 s in place of 22.
         float start=2.f;
-        if(FILE* f=_wfopen(L"C:/Mods/Enshrouded/TownPortal/tools/tree.start",L"r")){
+        if(FILE* f=DevOpenW(L"C:/Mods/Enshrouded/TownPortal/tools/tree.start",L"r")){
             if(std::fscanf(f,"%f",&start)!=1||!(start>=0.2f))start=2.f;
             std::fclose(f);
         }
@@ -3966,7 +3990,7 @@ bool OwnedTreeReady() {
     static uint64_t checked=0;static unsigned least=2000,still=1500;
     if(now-checked>1000){
         checked=now;least=2000;still=1500;
-        if(FILE* f=_wfopen(L"C:/Mods/Enshrouded/TownPortal/tools/tree.settle",L"r")){
+        if(FILE* f=DevOpenW(L"C:/Mods/Enshrouded/TownPortal/tools/tree.settle",L"r")){
             unsigned a=0,b=0;
             if(std::fscanf(f,"%u %u",&a,&b)==2&&a>=500&&b>=500){least=a;still=b;}
             std::fclose(f);
@@ -3990,24 +4014,24 @@ void RenderHoldingMesher(void* result,void* context,void* input,void* target,con
     void* mesher=state?At<void*>(state,0x978):nullptr;
     // Dev test: tools\mesher.hidden keeps the mesher out of sight for good (bricks only).
     static uint64_t hiddenChecked=0;static bool hidden=false;
-    if(const uint64_t now=GetTickCount64();now-hiddenChecked>1000){hiddenChecked=now;hidden=GetFileAttributesW(L"C:\Mods\Enshrouded\TownPortal\tools\mesher.hidden")!=INVALID_FILE_ATTRIBUTES;}
+    if(const uint64_t now=GetTickCount64();now-hiddenChecked>1000){hiddenChecked=now;hidden=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/mesher.hidden");}
     const bool hold=mesher&&(!OwnedTreeReady()||hidden);
     {   // Dev test: tools\state6d sets the view state's byte +0x6d (1 in the player's view) every frame.
         static uint64_t checked=0;static bool on=false;
-        if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;on=GetFileAttributesW(L"C:\Mods\Enshrouded\TownPortal\tools\state6d")!=INVALID_FILE_ATTRIBUTES;}
+        if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;on=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/state6d");}
         if(false&&on&&state)At<uint8_t>(state,0x6d)=1; // dev; +0x6d unverified since 2026-12-01
     }
     {   // Dev: tools\exit-clip.disabled turns the exit clip plane off (read every second).
         static uint64_t clipChecked=0;
         if(const uint64_t now=GetTickCount64();now-clipChecked>1000){
             clipChecked=now;
-            const bool clip=GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\exit-clip.disabled")==INVALID_FILE_ATTRIBUTES;
+            const bool clip=!DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\exit-clip.disabled");
             g_forceCameraCut=g_forceCameraCut||clip!=g_exitClipEnabled;g_exitClipEnabled=clip;
         }
     }
     // Dev test: tools\tree.hidden renders with the scene's brick tree out of sight (no bricks).
     static uint64_t treeChecked=0;static bool treeHidden=false;
-    if(const uint64_t now=GetTickCount64();now-treeChecked>1000){treeChecked=now;treeHidden=GetFileAttributesW(L"C:\Mods\Enshrouded\TownPortal\tools\tree.hidden")!=INVALID_FILE_ATTRIBUTES;}
+    if(const uint64_t now=GetTickCount64();now-treeChecked>1000){treeChecked=now;treeHidden=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/tree.hidden");}
     auto* modelScene=At<uint8_t*>(g_target->view,kViewModels);
     void* tree=modelScene&&treeHidden?At<void*>(modelScene,0xa80):nullptr;
     if(tree)At<void*>(modelScene,0xa80)=nullptr;
@@ -4069,7 +4093,7 @@ void RenderOwnedOnce(void* context,void* input) {
             {
                 static uint64_t checked=0;static bool one=false;static bool turn=false;
                 const uint64_t now=GetTickCount64();
-                if(now-checked>1000){checked=now;one=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/live.one")!=INVALID_FILE_ATTRIBUTES;}
+                if(now-checked>1000){checked=now;one=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/live.one");}
                 FarShotChoose(input);
                 bool can=!one&&!g_farShot.active&&g_liveSecond&&g_liveSecond->ticket&&g_liveSecond->image.context&&g_liveView.ready&&g_livePortal2.active&&now-std::min(now,g_liveSecondTick)<250;
                 if(can){
@@ -4083,7 +4107,7 @@ void RenderOwnedOnce(void* context,void* input) {
                 // Dev: tools/live.pairs gives each end two frames in a row and stores only the second
                 // (is what the capture reads of the view one frame old?).
                 static uint32_t phase=0;
-                if(can&&GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/live.pairs")!=INVALID_FILE_ATTRIBUTES){
+                if(can&&DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/live.pairs")){
                     phase=(phase+1)&3;turn=phase>=2;second=turn;g_liveNoStore=!(phase&1);
                 } else {turn=can&&!turn;second=turn;g_liveNoStore=false;}
                 g_liveAlternating=can;
@@ -4099,7 +4123,7 @@ void RenderOwnedOnce(void* context,void* input) {
             }
             g_nowPortal=second?g_livePortal2:g_livePortal;g_nowField=second?g_liveField2:g_liveField;
             // Dev: tools/live.same renders the first end on the second's turn too (into the second's image).
-            if(second&&GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/live.same")!=INVALID_FILE_ATTRIBUTES){g_nowPortal=g_livePortal;g_nowField=g_liveField;}
+            if(second&&DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/live.same")){g_nowPortal=g_livePortal;g_nowField=g_liveField;}
             g_liveNow=second?&g_liveView2:&g_liveView;
             if(g_farShot.active){g_nowPortal=g_farShot.portal;g_nowField=g_farShot.field;g_liveNow=&g_liveView;}
             PortalEndpoint from=g_nowField?g_nowPortal.fieldEnd:g_nowPortal.baseEnd;
@@ -4146,7 +4170,7 @@ void RenderOwnedOnce(void* context,void* input) {
             l.cameraShown=l.camera;
             // (tools/live.lag, dev: the frame stored for the other end, the stopgap used before the
             // frame was stored with its own matrices.)
-            if(g_liveAlternating&&!g_liveNoStore&&GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/live.lag")!=INVALID_FILE_ATTRIBUTES){
+            if(g_liveAlternating&&!g_liveNoStore&&DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/live.lag")){
                 LiveView& other=g_liveNow==&g_liveView2?g_liveView:g_liveView2;
                 l.armed=false;
                 if(&other==&g_liveView2)other.ready=g_liveView.ready;
@@ -4157,7 +4181,7 @@ void RenderOwnedOnce(void* context,void* input) {
             mapped[0]=!g_liveAlternating&&(g_renderedPortal!=g_nowPortal.portalId||g_renderedField!=g_nowField);
             // Without a cut both ends came out empty (the swirl only): the view's culling works
             // from its last frame, which was the other end's. tools/live.nocut (dev) tries it so.
-            if(g_liveAlternating&&GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/live.nocut")==INVALID_FILE_ATTRIBUTES)mapped[0]=1;
+            if(g_liveAlternating&&!DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/live.nocut"))mapped[0]=1;
             if(farShot&&g_farShot.frames==1)mapped[0]=1; // a cut into the snapshot pose (and back: FarShotDoneNow)
             std::memcpy(g_destinationPose.data(),mapped+0x38,g_destinationPose.size());
             g_destinationPoseValid=true;
@@ -4299,7 +4323,7 @@ uint8_t EquipmentHideHook(void* camera,uint8_t mode) {
 }
 bool g_snapshotCutBack{};
 bool g_snapshotRendering{};        // includes the restore frame until its draw has returned
-bool g_snapshotHolding{};          // this frame shows the snapshot camera: no portals in it
+std::atomic<bool> g_snapshotHolding{false}; // this frame shows the snapshot camera: no portals in it
 std::atomic<bool> g_snapshotCaptureNow{false};
 // Quaternions (x, y, z, w): Hamilton product, and rotating a vector.
 void QuatMul(const float* a,const float* b,float* out) {
@@ -4383,7 +4407,7 @@ void FarShotChoose(const void* input) {
     const bool ready=g_liveView.ready;
     if(ready&&!wasReady)readySince=now;
     wasReady=ready;
-    if(GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/farshot.off")!=INVALID_FILE_ATTRIBUTES){g_farShot.active=false;return;}
+    if(DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/farshot.off")){g_farShot.active=false;return;}
     if(g_farShot.active){
         if(!ready||now>g_liveUntil||now-g_farShot.startedAt>1500){
             if(now-g_farShot.startedAt>1500)greeneye::Host()->log("Town Portal: far snapshot gave up (no frame came back)");
@@ -4733,7 +4757,7 @@ void RefreshLivePlacement() {
     if(!l||!l->snapshot.valid||!g_target||!g_target->view||g_target->error)return;
     static uint64_t checked=0;static bool off=false;
     const uint64_t now=GetTickCount64();
-    if(now-checked>1000){checked=now;off=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/live.norefresh")!=INVALID_FILE_ATTRIBUTES;}
+    if(now-checked>1000){checked=now;off=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/live.norefresh");}
     if(off||now-std::min(now,l->snapshot.tick)>200)return;
     auto* state=At<uint8_t*>(g_target->view,kViewState);
     if(!state||!At<uint8_t>(state,0x1110))return;
@@ -5012,7 +5036,7 @@ void MotionRecord(void* scope,uint8_t* state,uint8_t* inputs,const ImageView& de
             static uint64_t readAt=0;static float tuned=1.f;static bool off=false,cycle=false,cycle2=false,noaim=false;
             if(now-readAt>1000){
                 readAt=now;tuned=1.f;off=false;cycle=false;cycle2=false;noaim=false;
-                if(FILE* f=_wfopen(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\motion.tune",L"r")){
+                if(FILE* f=DevOpenW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\motion.tune",L"r")){
                     char text[32]{};
                     if(std::fgets(text,sizeof(text),f)){
                         if(!std::strncmp(text,"off",3))off=true;
@@ -5082,7 +5106,7 @@ void DepthRecord(void* scope,const ImageView& depth,uint64_t now) {
     auto* d=g_depthPass;
     if(!d||d->error||!g_depthBegin||!(g_motionCount+g_swirlCount))return;
     static uint64_t checked=0;static bool off=false;
-    if(now-checked>1000){checked=now;off=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/depth.off")!=INVALID_FILE_ATTRIBUTES;}
+    if(now-checked>1000){checked=now;off=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/depth.off");}
     if(off)return;
     const auto info=InspectImage(depth);
     if(!info.valid||info.format<0x7c||info.format>0x82)return;
@@ -5199,7 +5223,7 @@ bool OwnedPortalDraw(void* scope,uint8_t* state,uint8_t* inputs) {
     if(!c.enabled||!c.framePipeline||c.error||!g_target||g_target->error||!g_world||!g_liveNow)return false;
     static uint64_t checked=0;static bool off=false;
     const auto now=GetTickCount64();
-    if(now-checked>1000){checked=now;off=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/live.noloop")!=INVALID_FILE_ATTRIBUTES;}
+    if(now-checked>1000){checked=now;off=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/live.noloop");}
     if(off||!InFrameEnabled(now))return false;
     // Not while two ends take turns: the inner portal is placed with the view state's matrices,
     // which are then the other end's, and it came out as spirals and bands (2026-11-10).
@@ -5209,7 +5233,7 @@ bool OwnedPortalDraw(void* scope,uint8_t* state,uint8_t* inputs) {
     // 2026-11-10.) tools/live.noloop2 (dev) leaves the inner portal out while taking turns.
     const auto& l=*g_liveNow;
     const bool own=g_liveAlternating;
-    if(own&&(!l.haveMatrices||GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/live.noloop2")!=INVALID_FILE_ATTRIBUTES))return false;
+    if(own&&(!l.haveMatrices||DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/live.noloop2")))return false;
     struct Swap {
         uint8_t* state;bool on;float view[16],projection[16];
         Swap(uint8_t* s,bool o,const LiveView& l):state(s),on(o){
@@ -5256,14 +5280,14 @@ bool OwnedPortalDraw(void* scope,uint8_t* state,uint8_t* inputs) {
     static float swirlSaved[std::size(g_swirlVertices)][3*kVertexFloats];
     std::memcpy(motionSaved,g_motionSlots,sizeof(motionSaved));
     std::memcpy(swirlSaved,g_swirlVertices,sizeof(swirlSaved));
-    g_innerDraw=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/inner.mist")==INVALID_FILE_ATTRIBUTES;
+    g_innerDraw=!DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/inner.mist");
     CompositeRecord(scope,state,depth,true,slots,count,now,std::isfinite(invExposure)&&invExposure>0?invExposure:0.f);
     g_innerDraw=false;
     // Its depth too, so the stored frame holds the inner portal at its own distance: the next
     // level is found through it (without this the loop stopped one level deep, 2026-11-10).
     // Only when the far view's depth is of the kind the depth pass was made for.
     if(g_depthPass&&g_depthPass->pipeline&&g_depthPass->format==depthInfo.format&&g_depthPass->madeFor==depthInfo.format
-       &&GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/live.nodepth")==INVALID_FILE_ATTRIBUTES)
+       &&!DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/live.nodepth"))
         DepthRecord(scope,depth,now);
     {static uint64_t toldAt=0;if(now-toldAt>10000){toldAt=now;char line[200]{};
         std::snprintf(line,sizeof(line),"Town Portal: portal in portal: far depth format %u (%ux%u), depth pass made for %u (pipeline %d), drawn slots %u, frames %llu",
@@ -5289,7 +5313,7 @@ float g_farInvExposure{};bool g_farPortalDrawn{};
 void FarPortalEarly(void* scope,uint8_t* state) {
     if(g_farPortalDrawn||!(g_farInvExposure>0)||!std::isfinite(g_farInvExposure))return;
     static uint64_t checked=0;static bool off=false;
-    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;off=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/farportal.late")!=INVALID_FILE_ATTRIBUTES;}
+    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;off=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/farportal.late");}
     if(off)return;
     std::lock_guard lock(g_lock);
     if(!g_target||!g_target->view||g_target->error||!g_liveNow||!g_liveNow->armed)return;
@@ -5326,7 +5350,7 @@ void VfxPassEarly(void* scope,uint8_t* state,bool playersOwn=false) {
     greeneye::Lease lease;
     if(!lease||(!state&&!playersOwn)||!g_composite||!g_target||!g_target->ticket||!g_world)return;
     static uint64_t checked=0;static bool off=false;
-    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;off=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/vfxpass.off")!=INVALID_FILE_ATTRIBUTES;}
+    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;off=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/vfxpass.off");}
     if(off)return;
     std::lock_guard lock(g_lock);
     if(playersOwn)state=WorldState();
@@ -5354,7 +5378,7 @@ using PreWaterFn=void*(*)(void* scope,void* object,void* description);
 PreWaterFn g_preWater{};
 void* PreWaterHook(void* scope,void* object,void* description) {
     static uint64_t checked=0;static bool off=false;
-    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;off=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/prewater.off")!=INVALID_FILE_ATTRIBUTES;}
+    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;off=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/prewater.off");}
     if(!off&&g_ownedAspectNow<=0&&g_inPlayerRender)VfxPassEarly(scope,nullptr,true);
     return g_preWater(scope,object,description);
 }
@@ -5369,7 +5393,6 @@ void* PreWaterHook(void* scope,void* object,void* description) {
 // The copy is a colour image (R32F, a third of the frame's size): a pipeline of its own writes
 // the lens's depth into it as a colour (shader mode +3000), where the scene's depth has nothing
 // nearer.
-void* g_waterDepthPipeline{};uint32_t g_waterDepthHash{};
 void WaterDepthRecord(void* scope,uint8_t* state,uint8_t* water) {
     auto& c=*g_composite;
     if(!c.enabled||!c.pipeline||!c.layout||!c.vertices||!c.graphics||c.error||!g_motionCount)return;
@@ -5431,7 +5454,7 @@ void* WaterRasterHook(void* scope,void* water,void* description) {
     void* result=g_waterRaster(scope,water,description);
     greeneye::Lease lease;
     static uint64_t checked=0;static bool off=true;
-    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;off=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/waterdepth.on")==INVALID_FILE_ATTRIBUTES;}
+    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;off=!DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/waterdepth.on");}
     if(lease&&!off&&water&&g_ownedAspectNow<=0&&g_inPlayerRender&&g_composite&&g_target&&g_target->ticket&&!g_target->error&&g_world){
         std::lock_guard lock(g_lock);
         if(WorldState()&&!g_snapshotHoldingEarly()&&g_motionCount)WaterDepthGuard(scope,static_cast<uint8_t*>(water));
@@ -5441,7 +5464,7 @@ void* WaterRasterHook(void* scope,void* water,void* description) {
 void** VfxFogSlot(uint8_t* state) {
     greeneye::Lease lease;
     static uint64_t checked=0;static bool keep=false;
-    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;keep=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/fxfog.on")!=INVALID_FILE_ATTRIBUTES;}
+    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;keep=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/fxfog.on");}
     if(lease&&!keep&&state&&g_ownedAspectNow>0&&g_target&&g_target->view&&At<uint8_t*>(g_target->view,kViewState)==state)return &At<void*>(state,0xb40);
     return nullptr;
 }
@@ -5455,7 +5478,7 @@ void HalfDepthBeforeEffects(void* scope,uint8_t* state) {
     if(!g_composite||!g_target||!g_world||state!=WorldState())return;
     static uint64_t checked=0;static bool off=false;
     const uint64_t now=GetTickCount64();
-    if(now-checked>1000){checked=now;off=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/halfdepth.off")!=INVALID_FILE_ATTRIBUTES;}
+    if(now-checked>1000){checked=now;off=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/halfdepth.off");}
     if(off||!g_earlyColour)return; // the portal was drawn before the effects this frame
     const ImageView half=At<ImageView>(state,0x220);
     if(!InspectImage(half).valid)return;
@@ -5495,7 +5518,7 @@ void DeferFar(void* scope,uint8_t* state,uint8_t* inputs,const ImageView& frameG
     static uint64_t fxChecked=0;static unsigned fxOnly=0;
     if(const uint64_t now=GetTickCount64();now-fxChecked>1000){
         fxChecked=now;fxOnly=0;
-        if(FILE* f=std::fopen("C:/Mods/Enshrouded/TownPortal/tools/live.fx","r")){if(std::fscanf(f,"%x",&fxOnly)!=1||fxOnly<0x100||fxOnly>0x220)fxOnly=0x1b0;std::fclose(f);}
+        if(FILE* f=DevOpenA("C:/Mods/Enshrouded/TownPortal/tools/live.fx","r")){if(std::fscanf(f,"%x",&fxOnly)!=1||fxOnly<0x100||fxOnly>0x220)fxOnly=0x1b0;std::fclose(f);}
         static uint64_t told=0;
         if(now-told>10000){told=now;char line[200]{};
             std::snprintf(line,sizeof(line),"Town Portal: far frame given: image id %llx; state +0x140 %llx, +0x180 %llx, +0x1b0 %llx",
@@ -5504,7 +5527,7 @@ void DeferFar(void* scope,uint8_t* state,uint8_t* inputs,const ImageView& frameG
     }
     const ImageView frame=fxOnly?At<ImageView>(state,fxOnly):frameGiven;
     static uint64_t checked=0;static bool direct=false;
-    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;direct=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/live.deferred")==INVALID_FILE_ATTRIBUTES; /* deferred storing blew the portal out to white (feedback through the portal-in-portal picture, 2026-11-10): off unless asked for */}
+    if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;direct=!DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/live.deferred"); /* deferred storing blew the portal out to white (feedback through the portal-in-portal picture, 2026-11-10): off unless asked for */}
     g_farInvExposure=At<float>(inputs,0x9c);
     const bool drawnEarly=g_farPortalDrawn;g_farPortalDrawn=false;
     if(g_farShot.captureNow){ // a FarShot frame: stored as the end's parallax picture, not live
@@ -5540,7 +5563,7 @@ void* EarlyColourHook(void* scope,void* object,void* description) {
     greeneye::Lease lease;
     if(lease&&object&&description&&g_composite&&g_target&&g_target->ticket&&g_world){
         static uint64_t checked=0;static bool off=false;
-        if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;off=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/early.off")!=INVALID_FILE_ATTRIBUTES;}
+        if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;off=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/early.off");}
         std::lock_guard lock(g_lock);
         auto* state=WorldState();
         if(state&&At<void*>(state,0x1120)==object)RunPendingFar(scope);
@@ -5656,7 +5679,7 @@ void* UpscaleHook(void* scope,uint8_t* upscalers,uint8_t* inputs) {
             std::lock_guard lock(g_lock);
             {
                 static uint64_t finalChecked=0;
-                if(const uint64_t now=GetTickCount64();now-finalChecked>1000){finalChecked=now;g_liveFinalTest=GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\live.final")!=INVALID_FILE_ATTRIBUTES;}
+                if(const uint64_t now=GetTickCount64();now-finalChecked>1000){finalChecked=now;g_liveFinalTest=DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\live.final");}
             }
             if((g_liveNow->armed||g_farShot.captureNow)&&g_target->view)DeferFar(scope,upscalers-0xf38,inputs,g_liveFinalTest?g_target->color:sceneColor,exposure,false);
             {static uint64_t told=0;if(const uint64_t now=GetTickCount64();now-told>20000){told=now;DescribeUpscaled("second camera's (after)",returned,inputs,upscalers);}}
@@ -5752,9 +5775,9 @@ void* RenderHook(void* result,void* scene,void* context,void* input,void* target
     // Dev: tools/owned.after renders the second camera after the player's view instead of before
     // it (which of the two leaves its mark on what the game keeps once for all views?).
     static uint64_t afterChecked=0;static bool ownedAfter=false;
-    if(const uint64_t tick=GetTickCount64();tick-afterChecked>1000){afterChecked=tick;ownedAfter=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/owned.after")!=INVALID_FILE_ATTRIBUTES;}
+    if(const uint64_t tick=GetTickCount64();tick-afterChecked>1000){afterChecked=tick;ownedAfter=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/owned.after");}
     bool ownedLater=false;
-    if(lease&&g_ownedPrepared.load()&&reinterpret_cast<uint64_t>(scene)==g_world->scene&&g_renderOnce.exchange(false)) {
+    if(lease&&g_ownedPrepared.load()&&g_world&&reinterpret_cast<uint64_t>(scene)==g_world->scene&&g_renderOnce.exchange(false)) {
         if(ownedAfter)ownedLater=true;
         else {
             std::lock_guard lock(g_lock);
@@ -5771,7 +5794,7 @@ void* RenderHook(void* result,void* scene,void* context,void* input,void* target
     uint8_t* heldState=nullptr;void* heldMesher=nullptr;
     if(lease&&g_world&&reinterpret_cast<uint64_t>(scene)==g_world->scene){
         static uint64_t checked=0;static bool on=false;
-        if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;on=GetFileAttributesW(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\player.nomesher")!=INVALID_FILE_ATTRIBUTES;}
+        if(const uint64_t now=GetTickCount64();now-checked>1000){checked=now;on=DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\player.nomesher");}
         if(on){heldState=WorldState();if(heldState){heldMesher=At<void*>(heldState,0x978);At<void*>(heldState,0x978)=nullptr;}}
     }
 #endif
@@ -5781,7 +5804,7 @@ void* RenderHook(void* result,void* scene,void* context,void* input,void* target
     uint8_t* waterByte=nullptr;uint8_t waterSaved=0;
     if(lease){
         static uint64_t waterChecked=0;static bool waterOff=false;
-        if(const uint64_t t=GetTickCount64();t-waterChecked>1000){waterChecked=t;waterOff=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/fx.nowater")!=INVALID_FILE_ATTRIBUTES;}
+        if(const uint64_t t=GetTickCount64();t-waterChecked>1000){waterChecked=t;waterOff=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/fx.nowater");}
         if(waterOff&&input){
             waterByte=(actualInput!=input?mappedInput.data():static_cast<uint8_t*>(input))+0x424;waterSaved=*waterByte;*waterByte=0;
             static uint64_t toldAt=0;
@@ -5803,13 +5826,13 @@ void* RenderHook(void* result,void* scene,void* context,void* input,void* target
         if(g_target&&g_target->view&&g_world&&g_world->ownedBound&&!g_target->error)
             RenderOwnedOnce(context,input);
     }
-    const bool holding=g_snapshotHolding;
+    const bool holding=g_snapshotHolding.load();
     if(snapshotFrame){
         std::lock_guard lock(g_lock);
         g_snapshotHolding=false;g_snapshotCaptureNow=false;g_snapshotRendering=false;
     }
     // Drawn inside the frame already (or a snapshot frame): no overlay this frame.
-    if(lease&&!holding&&g_world&&reinterpret_cast<uint64_t>(scene)==g_world->scene&&g_target->ticket&&!g_inFrameDrawn.exchange(false)){
+    if(lease&&!holding&&g_world&&reinterpret_cast<uint64_t>(scene)==g_world->scene&&g_target&&g_target->ticket&&!g_inFrameDrawn.exchange(false)){
         std::lock_guard lock(g_lock);
         CompositeRenderGuard(scene,context);
     }
@@ -6095,7 +6118,7 @@ bool Json(char* out,uint32_t capacity) {
         if(g_nativeThreads) threads=*g_nativeThreads;
         terrainProgress=g_terrainProgress;isolationFaults=g_isolationFaults;isolationTick=g_isolationTick;
     }
-    char input[0x841]{},target[0x51]{},scene[0x1f1]{};
+    char input[sizeof(capture.input)*2+1]{},target[sizeof(capture.target)*2+1]{},scene[sizeof(capture.sceneData)*2+1]{};
     Hex(capture.input.data(),capture.input.size(),input);
     Hex(capture.target.data(),capture.target.size(),target);
     Hex(capture.sceneData.data(),capture.sceneData.size(),scene);

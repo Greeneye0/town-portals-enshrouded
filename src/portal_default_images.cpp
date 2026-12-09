@@ -34,19 +34,20 @@ uint16_t Half(float f) {
     return uint16_t((exponent<<10)+(mantissa>>13));
 }
 std::shared_ptr<sharing::Image> Decode(int region,bool night) {
-    wchar_t path[MAX_PATH]{};GetModuleFileNameW(nullptr,path,MAX_PATH);
-    if(auto* slash=wcsrchr(path,L'\\'))slash[1]=0;
+    wchar_t exe[MAX_PATH]{};GetModuleFileNameW(nullptr,exe,MAX_PATH);
+    if(auto* slash=wcsrchr(exe,L'\\'))slash[1]=0;
     wchar_t name[64]{};
+    std::wstring path(exe);
     if(region>=kRegions){ // the easter egg's places (portal_easter.h)
         std::swprintf(name,64,L"%s.jpg",easter::kFiles[region-kRegions]);
-        wcscat_s(path,L"greeneye\\town-portal\\easter\\");
+        path+=L"greeneye\\town-portal\\easter\\";
     }else{
         std::swprintf(name,64,L"%s-%s.jpg",kRegionFiles[region],night?L"night":L"day");
-        wcscat_s(path,L"greeneye\\town-portal\\biomes\\");
+        path+=L"greeneye\\town-portal\\biomes\\";
     }
-    wcscat_s(path,name);
+    path+=name;
     std::vector<uint8_t> rgba;uint32_t width{},height{};
-    if(!LoadRgba(path,width,height,rgba,sharing::kWidth,sharing::kHeight)||width!=sharing::kWidth||height!=sharing::kHeight){
+    if(!LoadRgba(path.c_str(),width,height,rgba,sharing::kWidth,sharing::kHeight)||width!=sharing::kWidth||height!=sharing::kHeight){
         char line[160]{};std::snprintf(line,sizeof(line),"Town Portal: %s picture %ls not loaded (missing or not an image)",region>=kRegions?"easter egg":"default",name);
         Log(line);return nullptr;
     }
@@ -118,8 +119,9 @@ int Take(int region,bool night,std::shared_ptr<sharing::Image>& image) {
     return g_state;
 }
 void Stop() {
-    {std::lock_guard lock(g_mutex);g_stop=true;}g_wake.notify_all();
-    if(g_worker){if(g_worker->joinable())g_worker->join();delete g_worker;g_worker=nullptr;}
+    std::thread* worker{};
+    {std::lock_guard lock(g_mutex);g_stop=true;worker=g_worker;g_worker=nullptr;}g_wake.notify_all();
+    if(worker){if(worker->joinable())worker->join();delete worker;}
     std::lock_guard lock(g_mutex);g_state=-1;g_image.reset();g_region=-1;
 }
 }

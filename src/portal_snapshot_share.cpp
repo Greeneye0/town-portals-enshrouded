@@ -149,8 +149,9 @@ bool Enabled(){
 }
 uint64_t Epoch(){return g_epoch.load();}
 void Stop(){
-    {std::lock_guard lock(g_mutex);g_stop=true;g_epoch=0;}g_wake.notify_all();
-    if(g_worker){if(g_worker->joinable())g_worker->join();delete g_worker;g_worker=nullptr;}
+    std::thread* worker{};
+    {std::lock_guard lock(g_mutex);g_stop=true;g_epoch=0;worker=g_worker;g_worker=nullptr;}g_wake.notify_all();
+    if(worker){if(worker->joinable())worker->join();delete worker;}
     std::lock_guard lock(g_mutex);g_world=nullptr;g_account=g_advertised=0;
     g_portals.clear();g_auth.clear();g_outgoing.clear();g_incoming.clear();g_available=false;
     g_sent=g_received=g_completed=g_rejected=0;

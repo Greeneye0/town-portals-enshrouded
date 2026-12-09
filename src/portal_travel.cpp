@@ -7,6 +7,7 @@
 #include "portal_rules.h"
 #include "portal_names.h"
 #include "portal_snapshot_share.h"
+#include "portal_snapshot_identity.h"
 #include "portal_host_identity.h"
 #include "portal_easter.h"
 #include "portal_water.h"
@@ -1429,6 +1430,14 @@ int FarWaterAnswer(int x, int z, char* out, size_t capacity) {
     return std::snprintf(out, capacity, "/tpw1 %llu %d %d", static_cast<unsigned long long>(best), cm(field), cm(base));
 }
 
+// On the host, a portal open/close line counts only from the portal's owner. The owner travels as a
+// SteamID64, the chat sender as the game's account hash of it (SteamGameAccount); older lines with
+// no SteamID owner pass as before.
+static bool SenderOwns(bool isClientStore, uint64_t sender, uint64_t owner) {
+    if (isClientStore || !sender || !sharing::SteamPlayer(owner)) return true;
+    return sharing::SteamGameAccount(owner) == sender;
+}
+
 // 0: ordinary chat, 1: replace on host, 2: consume on client/host.
 int HandleProtocolChat(void* store, uint8_t type, uint64_t* text, uint32_t senderHandle,
                        uint64_t account, char* answer, size_t capacity) {
@@ -1547,6 +1556,7 @@ int HandleProtocolChat(void* store, uint8_t type, uint64_t* text, uint32_t sende
     // Portal Open / Sync broadcast: "/tpo2 ..." (or "/tpo1 ..." from older clients)
     PortalSyncMsg syncMsg{};
     if (ParsePortalSync(line, syncMsg)) {
+        if (!SenderOwns(isClientStore, account, syncMsg.ownerAccount)) return 2;
         uint64_t effAccount = syncMsg.ownerAccount ? syncMsg.ownerAccount : account;
         uint64_t localAcc = g_localAccount.load();
         // If this is our own portal echoed back to our client chat store, keep our exact local instance untouched
@@ -1632,6 +1642,7 @@ int HandleProtocolChat(void* store, uint8_t type, uint64_t* text, uint32_t sende
     // Portal Close broadcast: "/tpc1 ..."
     PortalCloseMsg closeMsg{};
     if (ParsePortalClose(line, closeMsg)) {
+        if (!SenderOwns(isClientStore, account, closeMsg.ownerAccount)) return 2;
         uint64_t effAccount = closeMsg.ownerAccount ? closeMsg.ownerAccount : account;
         {
             std::lock_guard guard(g_lock);

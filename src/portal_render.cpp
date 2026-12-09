@@ -1832,21 +1832,27 @@ void ClearNativeEffects() {
 // The game's language, unless town-portal.ini's [Controls] Language names one of text::kCodes
 // (a test switch: Town Portal's own text in that language; the game's names stay in the game's).
 text::Lang Language() {
+    static std::mutex lock;
     static int forced=-1;
     static uint64_t readAt=0;
-    const uint64_t now=GetTickCount64();
-    if(!readAt||now-readAt>2000){
-        readAt=now;
-        wchar_t value[16]{};
-        GetPrivateProfileStringW(L"Controls",L"Language",L"Auto",value,16,rules::Path().c_str());
-        forced=-1;
-        for(int i=0;i<int(text::Lang::count);++i){
-            wchar_t code[16]{};
-            for(int k=0;text::kCodes[i][k]&&k<15;++k)code[k]=wchar_t(text::kCodes[i][k]);
-            if(!_wcsicmp(value,code))forced=i;
+    int f=-1;
+    {
+        std::lock_guard guard(lock);
+        const uint64_t now=GetTickCount64();
+        if(!readAt||now-readAt>2000){
+            readAt=now;
+            wchar_t value[16]{};
+            GetPrivateProfileStringW(L"Controls",L"Language",L"Auto",value,16,rules::Path().c_str());
+            forced=-1;
+            for(int i=0;i<int(text::Lang::count);++i){
+                wchar_t code[16]{};
+                for(int k=0;text::kCodes[i][k]&&k<15;++k)code[k]=wchar_t(text::kCodes[i][k]);
+                if(!_wcsicmp(value,code))forced=i;
+            }
         }
+        f=forced;
     }
-    if(forced>=0)return text::Lang(forced);
+    if(f>=0)return text::Lang(f);
     int lang=g_language.load();
     return text::Lang(lang>=0?lang:0);
 }

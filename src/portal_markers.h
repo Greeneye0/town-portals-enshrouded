@@ -7,4 +7,5 @@
 
 namespace portal::markers {
 void Publish(uint8_t* uiClient, const std::vector<PortalInstance>& portals, uint64_t now);
+void Clear();
 }

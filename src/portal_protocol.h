@@ -64,11 +64,11 @@ inline bool NextInt(std::string_view& text, T& out, bool last) {
 
 // Format: "/tpg1 <nonce> <rawX> <rawY> <rawZ>"
 inline int FormatTeleportRequest(char* buf, size_t cap, uint64_t nonce, const FixedPos& target) {
-    return sprintf_s(buf, cap, "/tpg1 %llu %lld %lld %lld",
-                     static_cast<unsigned long long>(nonce),
-                     static_cast<long long>(target.x),
-                     static_cast<long long>(target.y),
-                     static_cast<long long>(target.z));
+    return std::snprintf(buf, cap, "/tpg1 %llu %lld %lld %lld",
+                         static_cast<unsigned long long>(nonce),
+                         static_cast<long long>(target.x),
+                         static_cast<long long>(target.y),
+                         static_cast<long long>(target.z));
 }
 
 inline bool ParseTeleportRequest(std::string_view text, TeleportRequestMsg& out) {
@@ -93,23 +93,23 @@ inline bool ParseTeleportRequest(std::string_view text, TeleportRequestMsg& out)
 // /tpo1 is the same without the owner's player id (older clients send it; the portal then
 // keeps the default colour). Older clients cannot read /tpo2.
 inline int FormatPortalSync(char* buf, size_t cap, const PortalInstance& p) {
-    return sprintf_s(buf, cap,
-                     "/tpo2 %llu %llu %lld %lld %lld %d %lld %lld %lld %d %lld %lld %lld %u %u",
-                     static_cast<unsigned long long>(p.portalId),
-                     static_cast<unsigned long long>(p.ownerAccount),
-                     static_cast<long long>(p.fieldEnd.pos.x),
-                     static_cast<long long>(p.fieldEnd.pos.y),
-                     static_cast<long long>(p.fieldEnd.pos.z),
-                     static_cast<int>(p.fieldEnd.yawMillirad),
-                     static_cast<long long>(p.baseEnd.pos.x),
-                     static_cast<long long>(p.baseEnd.pos.y),
-                     static_cast<long long>(p.baseEnd.pos.z),
-                     static_cast<int>(p.baseEnd.yawMillirad),
-                     static_cast<long long>(p.altarPos.x),
-                     static_cast<long long>(p.altarPos.y),
-                     static_cast<long long>(p.altarPos.z),
-                     p.ownerVisitedBase ? 1u : 0u,
-                     p.ownerPlayerId);
+    return std::snprintf(buf, cap,
+                         "/tpo2 %llu %llu %lld %lld %lld %d %lld %lld %lld %d %lld %lld %lld %u %u",
+                         static_cast<unsigned long long>(p.portalId),
+                         static_cast<unsigned long long>(p.ownerAccount),
+                         static_cast<long long>(p.fieldEnd.pos.x),
+                         static_cast<long long>(p.fieldEnd.pos.y),
+                         static_cast<long long>(p.fieldEnd.pos.z),
+                         static_cast<int>(p.fieldEnd.yawMillirad),
+                         static_cast<long long>(p.baseEnd.pos.x),
+                         static_cast<long long>(p.baseEnd.pos.y),
+                         static_cast<long long>(p.baseEnd.pos.z),
+                         static_cast<int>(p.baseEnd.yawMillirad),
+                         static_cast<long long>(p.altarPos.x),
+                         static_cast<long long>(p.altarPos.y),
+                         static_cast<long long>(p.altarPos.z),
+                         p.ownerVisitedBase ? 1u : 0u,
+                         p.ownerPlayerId);
 }
 
 inline bool ParsePortalSync(std::string_view text, PortalSyncMsg& out) {
@@ -134,15 +134,21 @@ inline bool ParsePortalSync(std::string_view text, PortalSyncMsg& out) {
         (withOwner && !detail::NextInt(text, m.ownerPlayerId, true))) {
         return false;
     }
-    if (!m.portalId) return false;
+    constexpr int64_t kMaxCoord = 100000LL * 4294967296LL;
+    auto validPos = [](const FixedPos& p) {
+        return p.x >= -kMaxCoord && p.x <= kMaxCoord &&
+               p.y >= -kMaxCoord && p.y <= kMaxCoord &&
+               p.z >= -kMaxCoord && p.z <= kMaxCoord;
+    };
+    if (!m.portalId || !validPos(m.fieldPos) || !validPos(m.basePos) || !validPos(m.altarPos)) return false;
     out = m;
     return true;
 }
 
 // Format: "/tpb1 <portalId> <ownerAccount> <bx> <by> <bz> <byaw>"
 inline int FormatBaseSpot(char* buf, size_t cap, const BaseSpotMsg& m) {
-    return sprintf_s(buf, cap, "/tpb1 %llu %llu %lld %lld %lld %d",
-                     static_cast<unsigned long long>(m.portalId),
+    return std::snprintf(buf, cap, "/tpb1 %llu %llu %lld %lld %lld %d",
+                         static_cast<unsigned long long>(m.portalId),
                      static_cast<unsigned long long>(m.ownerAccount),
                      static_cast<long long>(m.basePos.x),
                      static_cast<long long>(m.basePos.y),
@@ -162,16 +168,20 @@ inline bool ParseBaseSpot(std::string_view text, BaseSpotMsg& out) {
         !detail::NextInt(text, m.baseYaw, true)) {
         return false;
     }
-    if (!m.portalId || !m.ownerAccount) return false;
+    constexpr int64_t kMaxCoord = 100000LL * 4294967296LL;
+    if (!m.portalId || !m.ownerAccount ||
+        m.basePos.x < -kMaxCoord || m.basePos.x > kMaxCoord ||
+        m.basePos.y < -kMaxCoord || m.basePos.y > kMaxCoord ||
+        m.basePos.z < -kMaxCoord || m.basePos.z > kMaxCoord) return false;
     out = m;
     return true;
 }
 
 // Format: "/tpc1 <portalId> <account>"
 inline int FormatPortalClose(char* buf, size_t cap, uint64_t portalId, uint64_t ownerAccount) {
-    return sprintf_s(buf, cap, "/tpc1 %llu %llu",
-                     static_cast<unsigned long long>(portalId),
-                     static_cast<unsigned long long>(ownerAccount));
+    return std::snprintf(buf, cap, "/tpc1 %llu %llu",
+                         static_cast<unsigned long long>(portalId),
+                         static_cast<unsigned long long>(ownerAccount));
 }
 
 inline bool ParsePortalClose(std::string_view text, PortalCloseMsg& out) {
@@ -190,7 +200,7 @@ inline bool ParsePortalClose(std::string_view text, PortalCloseMsg& out) {
 // A player's preferred portal colour (portal_colors.h), sent with each announcement of their
 // portal. Format: "/tpk1 <playerId> <slot + 1, 0 for none>". Older versions keep it out of sight.
 inline int FormatColour(char* buf, size_t cap, uint32_t playerId, int slot) {
-    return sprintf_s(buf, cap, "/tpk1 %u %d", playerId, slot >= 0 && slot < 16 ? slot + 1 : 0);
+    return std::snprintf(buf, cap, "/tpk1 %u %d", playerId, slot >= 0 && slot < 16 ? slot + 1 : 0);
 }
 
 inline bool ParseColour(std::string_view text, uint32_t& playerId, int& slot) {
@@ -212,8 +222,8 @@ struct EasterEggMsg {
 };
 
 inline int FormatEasterEgg(char* buf, size_t cap, const EasterEggMsg& m) {
-    return sprintf_s(buf, cap, "/tpx1 %llu %llu %u", static_cast<unsigned long long>(m.portalId),
-                     static_cast<unsigned long long>(m.ownerAccount), m.place);
+    return std::snprintf(buf, cap, "/tpx1 %llu %llu %u", static_cast<unsigned long long>(m.portalId),
+                         static_cast<unsigned long long>(m.ownerAccount), m.place);
 }
 
 inline bool ParseEasterEgg(std::string_view text, EasterEggMsg& out) {

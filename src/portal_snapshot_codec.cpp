@@ -64,7 +64,7 @@ bool Encode(const Image& image,Encoded& out) {
     // Without the Compression API (Wine) a picture is not shared at all: 16 MB uncompressed
     // would hold up the other pictures for long.
     if(!Cabinet().Available())return false;
-    if(!Cabinet().createCompressor(COMPRESS_ALGORITHM_XPRESS_HUFF,nullptr,&c))return true;
+    if(!Cabinet().createCompressor(COMPRESS_ALGORITHM_XPRESS_HUFF,nullptr,&c))return false;
     auto planes=Planes(image.pixels,false);SIZE_T size{};
     Cabinet().compress(c,planes.data(),planes.size(),nullptr,0,&size);
     // The sizing call reports capacity (which can exceed raw size), not the

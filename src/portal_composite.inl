@@ -178,6 +178,8 @@ void CompositeRelease() {
     CompositeReleaseObject(g_composite->framePipeline);
     CompositeReleaseObject(g_composite->lightPipeline);
     CompositeReleaseObject(g_composite->capturePipeline);
+    CompositeReleaseObject(g_waterDepthPipeline);
+    g_waterDepthHash=0;
     if(g_composite->snapshotTicket&&g_target&&g_target->root)
         g_release(At<void*>(reinterpret_cast<void*>(g_target->root),0x160),&g_composite->snapshotTicket);
     if(g_snapshotScratch)*g_snapshotScratch={}; // allocated under snapshotTicket
@@ -197,7 +199,7 @@ bool CompositeCreate() {
     c.enabled=CompositeAllowed();
     if(!c.enabled)return true;
     if(!CompositeNativeMatches(g_nativeBase)){c.error=9;c.enabled=false;return false;}
-    if(!c.image.context){c.error=10;c.enabled=false;return false;}
+    if(!c.image.context||!g_target||!g_target->color.context){c.error=10;c.enabled=false;return false;}
     c.stage=1;
     c.graphics=At<void*>(reinterpret_cast<void*>(g_target->color.context),8);
     auto* device=At<void*>(c.graphics,0x278);
@@ -211,16 +213,34 @@ bool CompositeCreate() {
     alignas(8) uint8_t layout[0x30]{};
     At<void*>(layout,0)=c.bindings;At<uint32_t>(layout,0x20)=1;
     c.layout=DeviceMethod<void*(*)(void*,const void*)>(device,0x38)(device,layout);
-    if(!c.layout){c.error=2;return false;}
+    if(!c.layout){
+        Native<void(*)(void*,void**)>(0xfe8740)(c.graphics,&c.bindings);
+        c.error=2;return false;
+    }
     // Native attribute types: float2=1, float4=3; locations 0,6,7, the four
     // rows of the screen-to-portal matrix at 8-11, the owner's colour at 12 and at 13 the
     // frame: anti-aliasing jitter x, y and 1 when drawn into the game's scene colour. Then at
     // 1-4 the snapshot's rows and info, at 5 the cast effect (hand in portal metres, effect).
     const uint8_t attributes[]={0,1,6,3,7,1,8,3,9,3,10,3,11,3,12,3,13,3,1,3,2,3,3,3,4,3,5,3};span={attributes,14};
     c.vertices=Native<void*(*)(void*,const NativeSpan*)>(0xfe5490)(c.graphics,&span);
-    if(!c.vertices||At<uint8_t>(c.vertices,0x22)!=kVertexFloats*4){c.error=3;return false;}
+    if(!c.vertices||At<uint8_t>(c.vertices,0x22)!=kVertexFloats*4){
+        CompositeReleaseObject(c.layout);
+        Native<void(*)(void*,void**)>(0xfe8740)(c.graphics,&c.bindings);
+        c.vertices=nullptr;
+        c.error=3;return false;
+    }
     c.stage=3;
-    if(!CompositePipelines(device))return false;
+    if(!CompositePipelines(device)){
+        CompositeReleaseObject(c.pipeline);
+        CompositeReleaseObject(c.blendPipeline);
+        CompositeReleaseObject(c.framePipeline);
+        CompositeReleaseObject(c.lightPipeline);
+        CompositeReleaseObject(c.capturePipeline);
+        CompositeReleaseObject(c.layout);
+        Native<void(*)(void*,void**)>(0xfe8740)(c.graphics,&c.bindings);
+        c.vertices=nullptr;
+        return false;
+    }
     c.stage=4;return true;
 }
 uint32_t ShaderHash() {
@@ -450,7 +470,7 @@ void CompositeRecord(void* pass,void* state,const ImageView& depth,bool inFrame,
                 for(int k=0;k<kSnapshots;++k)if(snapshot[i]==&c.snapshots[k]&&g_snapshotDefault[k]){snapshot[i]=nullptr;hidDefault=true;break;}
             {   // Dev: tools/blank.test shows every portal as still waiting for its picture (to judge the look).
                 static uint64_t checked=0;static bool blank=false;
-                if(now-checked>1000){checked=now;blank=GetFileAttributesW(L"C:/Mods/Enshrouded/TownPortal/tools/blank.test")!=INVALID_FILE_ATTRIBUTES;}
+                if(now-checked>1000){checked=now;blank=DevFlagExists(L"C:/Mods/Enshrouded/TownPortal/tools/blank.test");}
                 if(blank)snapshot[i]=nullptr;
             }
             // Either side: the way home too has a default picture until a capture of the altar

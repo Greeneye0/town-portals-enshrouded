@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 
 namespace portal::names {
 namespace {
@@ -94,26 +95,24 @@ int RegionAtImpl(float x, float z) {
     return -1;
 }
 
-bool g_fallback = false;
-
-bool RegionName(float x, float z, char* out, size_t cap) {
+bool RegionName(float x, float z, char* out, size_t cap, bool& fallback) {
     int region = RegionAtImpl(x, z);
     if (region < 0) return false;
     if (render::GameText(kRegionNameLoca[region], out, cap)) return true;
-    g_fallback = true;
+    fallback = true;
     std::snprintf(out, cap, "%s", kRegionNameEnglish[region]);
     return true;
 }
 
 // The game's named location (town, camp, ruin, lake ...) whose trigger area holds the point:
 // the narrowest one, from tools/make_locations.py. Game text can carry <location> tags.
-bool LocationName(float x, float y, float z, char* out, size_t cap) {
+bool LocationName(float x, float y, float z, char* out, size_t cap, bool& fallback) {
     int index = FindGameLocation(x, y, z);
     if (index < 0) return false;
     const GameLocation& location = kGameLocations[index];
     char raw[128]{};
     if (!render::GameText(location.nameLoca, raw, sizeof(raw))) {
-        g_fallback = true;
+        fallback = true;
         std::snprintf(out, cap, "%s", location.english);
         return true;
     }
@@ -130,6 +129,7 @@ bool LocationName(float x, float y, float z, char* out, size_t cap) {
 }
 
 struct Cached { uint64_t portalId = 0, tick = 0; bool fromField = false; char name[80]{}; };
+std::mutex g_destLock;
 Cached g_destinations[16];
 } // namespace
 
@@ -160,33 +160,43 @@ bool RegionTitle(int region, char* out, size_t cap) {
 
 // The destination of travelling from one end of a portal, cached for two seconds per end.
 const char* Destination(uint8_t* uiClient, const PortalInstance& p, bool fromField) {
+    thread_local char tlsName[80]{};
     uint64_t now = GetTickCount64();
+    {
+        std::lock_guard lock(g_destLock);
+        for (const auto& c : g_destinations) {
+            if (c.portalId == p.portalId && c.fromField == fromField && now - c.tick < 2000) {
+                std::memcpy(tlsName, c.name, sizeof(tlsName));
+                return tlsName;
+            }
+        }
+    }
+    // The narrowest name for the far end's area: the game's named location around it, else a
+    // named place on the map within 150 m, else the region it lies in.
+    const auto& end = fromField ? p.baseEnd : p.fieldEnd;
+    const float x = end.wx, z = end.wz;
+    bool fallback = false;
+    // A Hollow Halls dungeon first: it lies at the world's edge, where the region map would name
+    // whatever region borders it.
+    bool named = (InHollowHalls(x, end.wy, z) && HollowHallsName(x, end.wy, z, tlsName, sizeof(tlsName))) ||
+                 LocationName(x, end.wy, z, tlsName, sizeof(tlsName), fallback) ||
+                 ReadNearestPlace(uiClient, x, z, tlsName, sizeof(tlsName)) ||
+                 RegionName(x, z, tlsName, sizeof(tlsName), fallback);
+    if (!named)
+        std::snprintf(tlsName, sizeof(tlsName), "%s",
+                      text::Get(render::Language(), fromField ? text::YourAltar : text::OpeningPlace));
+    std::lock_guard lock(g_destLock);
     Cached* slot = &g_destinations[0];
     for (auto& c : g_destinations) {
         if (c.portalId == p.portalId && c.fromField == fromField) { slot = &c; break; }
         if (c.tick < slot->tick) slot = &c;
     }
-    if (slot->portalId == p.portalId && slot->fromField == fromField && now - slot->tick < 2000) return slot->name;
     slot->portalId = p.portalId;
     slot->fromField = fromField;
-    slot->tick = now;
-    // The narrowest name for the far end's area: the game's named location around it, else a
-    // named place on the map within 150 m, else the region it lies in.
-    const auto& end = fromField ? p.baseEnd : p.fieldEnd;
-    const float x = end.wx, z = end.wz;
-    g_fallback = false;
-    // A Hollow Halls dungeon first: it lies at the world's edge, where the region map would name
-    // whatever region borders it.
-    bool named = (InHollowHalls(x, end.wy, z) && HollowHallsName(x, end.wy, z, slot->name, sizeof(slot->name))) ||
-                 LocationName(x, end.wy, z, slot->name, sizeof(slot->name)) ||
-                 ReadNearestPlace(uiClient, x, z, slot->name, sizeof(slot->name)) ||
-                 RegionName(x, z, slot->name, sizeof(slot->name));
-    if (!named)
-        std::snprintf(slot->name, sizeof(slot->name), "%s",
-                      text::Get(render::Language(), fromField ? text::YourAltar : text::OpeningPlace));
     // The game's text for it was not ready (queued for the UI thread): look again soon.
-    if (g_fallback) slot->tick = now - 1800;
-    return slot->name;
+    slot->tick = fallback ? now - 1800 : now;
+    std::memcpy(slot->name, tlsName, sizeof(slot->name));
+    return tlsName;
 }
 
 bool PlayerName(uint8_t* uiClient, uint32_t playerId, char* out, size_t cap) {

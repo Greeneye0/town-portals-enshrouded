@@ -34,7 +34,10 @@ struct Table {
 #pragma pack(pop)
 static_assert(sizeof(Marker) == 60 && sizeof(Table) == 976); // the map mod checks the same sizes
 
+HANDLE g_mapping = nullptr;
 Table* g_table = nullptr;
+Marker g_lastMarkers[16]{};
+uint32_t g_lastCount = UINT32_MAX;
 
 Table* Open() {
     if (g_table) return g_table;
@@ -44,12 +47,33 @@ Table* Open() {
     HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Table), name);
     if (!mapping) return nullptr;
     g_table = static_cast<Table*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Table)));
-    if (g_table) {
-        g_table->magic = 0x314D5054u;
-        g_table->version = 1;
+    if (!g_table) {
+        CloseHandle(mapping);
+        return nullptr;
     }
+    g_mapping = mapping;
+    g_table->magic = 0x314D5054u;
+    g_table->version = 1;
     return g_table;
 }
+}
+
+void Clear() {
+    if (g_table) {
+        g_table->sequence = g_table->sequence + 1;
+        MemoryBarrier();
+        g_table->count = 0;
+        std::memset(g_table->markers, 0, sizeof(g_table->markers));
+        MemoryBarrier();
+        g_table->sequence = g_table->sequence + 1;
+        UnmapViewOfFile(g_table);
+        g_table = nullptr;
+    }
+    if (g_mapping) {
+        CloseHandle(g_mapping);
+        g_mapping = nullptr;
+    }
+    g_lastCount = UINT32_MAX;
 }
 
 void Publish(uint8_t* uiClient, const std::vector<PortalInstance>& portals, uint64_t now) {
@@ -75,6 +99,9 @@ void Publish(uint8_t* uiClient, const std::vector<PortalInstance>& portals, uint
             std::memcpy(m.ownerName, owner, sizeof(owner));
         }
     }
+    if (count == g_lastCount && std::memcmp(out, g_lastMarkers, sizeof(out)) == 0) return;
+    std::memcpy(g_lastMarkers, out, sizeof(out));
+    g_lastCount = count;
     table->sequence = table->sequence + 1; // odd: writing
     MemoryBarrier();
     std::memcpy(table->markers, out, sizeof(out));

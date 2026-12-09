@@ -5,6 +5,7 @@
 #include "portal_snapshot_cache.h"
 #include <condition_variable>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace portal::homecache {
@@ -16,12 +17,16 @@ std::thread* g_worker{};bool g_stop{};
 std::deque<Job> g_jobs;
 Key g_loadKey{};int g_loadState=-1;std::shared_ptr<sharing::Image> g_loaded;
 
-void Path(const Key& key,wchar_t* path,const wchar_t* suffix=L"") {
-    GetModuleFileNameW(nullptr,path,MAX_PATH);
-    if(auto* slash=wcsrchr(path,L'\\'))slash[1]=0;
-    wcscat_s(path,MAX_PATH,L"greeneye\\town-portal\\");
+std::wstring Path(const Key& key,const wchar_t* suffix=L"") {
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr,exe,MAX_PATH);
+    if(auto* slash=wcsrchr(exe,L'\\'))slash[1]=0;
     wchar_t name[96]{};FileName(key,name,96);
-    wcscat_s(path,MAX_PATH,name);wcscat_s(path,MAX_PATH,suffix);
+    std::wstring path(exe);
+    path+=L"greeneye\\town-portal\\";
+    path+=name;
+    path+=suffix;
+    return path;
 }
 void Log(const char* line) {if(auto* host=greeneye::Host())host->log(line);}
 
@@ -29,21 +34,21 @@ void SaveNow(const Key& key,const sharing::Image& image) {
     const auto bytes=EncodeFile(key,image);
     if(bytes.empty()){Log("Town Portal: home snapshot not saved (unusable pixels)");return;}
     // Written beside the file and then moved over it, so a crash never leaves half a file.
-    wchar_t path[MAX_PATH]{},temp[MAX_PATH]{};Path(key,path);Path(key,temp,L".tmp");
-    HANDLE file=CreateFileW(temp,GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    const std::wstring path=Path(key),temp=Path(key,L".tmp");
+    HANDLE file=CreateFileW(temp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(file==INVALID_HANDLE_VALUE){Log("Town Portal: home snapshot not saved (cannot create the file)");return;}
     DWORD written{};const bool ok=WriteFile(file,bytes.data(),DWORD(bytes.size()),&written,nullptr)&&written==bytes.size();
     CloseHandle(file);
-    if(!ok||!MoveFileExW(temp,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
-        DeleteFileW(temp);Log("Town Portal: home snapshot not saved (write failed)");return;
+    if(!ok||!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
+        DeleteFileW(temp.c_str());Log("Town Portal: home snapshot not saved (write failed)");return;
     }
     char line[128]{};
     std::snprintf(line,sizeof(line),"Town Portal: home snapshot saved for the next login (%.1f MB)",double(bytes.size())/1048576.);
     Log(line);
 }
 std::shared_ptr<sharing::Image> LoadNow(const Key& key) {
-    wchar_t path[MAX_PATH]{};Path(key,path);
-    HANDLE file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    const std::wstring path=Path(key);
+    HANDLE file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(file==INVALID_HANDLE_VALUE)return nullptr;
     LARGE_INTEGER size{};std::vector<uint8_t> bytes;
     if(GetFileSizeEx(file,&size)&&size.QuadPart>0&&size.QuadPart<=LONGLONG(sizeof(FileHeader)+sharing::kMaxEncoded)){
@@ -80,8 +85,8 @@ void Queue(Job job) {
 }
 bool Exists(const Key& key) {
     if(!Valid(key))return false;
-    wchar_t path[MAX_PATH]{};Path(key,path);
-    return GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES;
+    const std::wstring path=Path(key);
+    return GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES;
 }
 void Save(const Key& key,std::shared_ptr<const sharing::Image> image) {
     if(!Valid(key)||!image)return;
@@ -99,8 +104,9 @@ int TakeLoaded(const Key& key,std::shared_ptr<sharing::Image>& image) {
     return g_loadState;
 }
 void Stop() {
-    {std::lock_guard lock(g_mutex);g_stop=true;g_jobs.clear();}g_wake.notify_all();
-    if(g_worker){if(g_worker->joinable())g_worker->join();delete g_worker;g_worker=nullptr;}
+    std::thread* worker{};
+    {std::lock_guard lock(g_mutex);g_stop=true;g_jobs.clear();worker=g_worker;g_worker=nullptr;}g_wake.notify_all();
+    if(worker){if(worker->joinable())worker->join();delete worker;}
     std::lock_guard lock(g_mutex);g_loadState=-1;g_loaded.reset();
 }
 }
