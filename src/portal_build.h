@@ -21,7 +21,7 @@ inline bool Matches(uint32_t stamp, uint32_t size) {
         if (std::memcmp(section[i].Name, ".bind", 6) == 0) return false;
     return true;
 }
-constexpr uint32_t kClientStamp = 0x6b10442d, kClientSize = 0x2a7b000;  // the 2026-12-03 hotfix (was 0x6b0edfc6 / 0x2a7c000)
-constexpr uint32_t kServerStamp = 0x6aeb143e, kServerSize = 0x1dde000;  // the 11-04 server: the dedicated server has not updated yet
+constexpr uint32_t kClientStamp = 0x6b181721, kClientSize = 0x2a7c000;  // the 2026-12-09 build, Steam 27234833 (was 0x6b10442d / 0x2a7b000, the 12-03 hotfix)
+constexpr uint32_t kServerStamp = 0x6b104429, kServerSize = 0x1dfc000;  // the 2026-12-03 server, Steam 27094742 (was 0x6aeb143e / 0x1dde000, the 11-04 server)
 inline bool Client() { return Matches(kClientStamp, kClientSize); }
 }
