@@ -2258,7 +2258,11 @@ void RunGameplayTick(void* app, std::vector<portal::PortalInstance>& outPortals,
             // Ground refinement is for arrival safety, not a per-frame visual effect.
             static uint64_t lastGroundTick[portal::kMaxPortals]{};
             size_t groundSlot=size_t(&p-outPortals.data()) % portal::kMaxPortals;
-            if (dbSq < 40.0f * 40.0f && now >= lastGroundTick[groundSlot] + 500) {
+            // Also from afar, less often: the live view carries the viewer's eye to this end's height, and a
+            // base end left at its first guess sat a metre under the altar room's floor (the portal looked
+            // "half inside / under the ground", user 2026-12-11: end at 842.5, floor at 843.4). The ray
+            // only answers where the terrain is there to hit; otherwise nothing changes.
+            if (now >= lastGroundTick[groundSlot] + (dbSq < 40.0f * 40.0f ? 500 : 3000)) {
                 lastGroundTick[groundSlot] = now;
                 float refinedBaseY = std::max(p.baseEnd.wy, p.altarY);
                 if (portal::travel::RefineLocalGroundY(p.baseEnd.wx, refinedBaseY, p.baseEnd.wz)) {
@@ -2777,7 +2781,7 @@ GREENEYE_MOD_START {
     portal::rules::AddPortalsKey(L"NoFun", portal::rules::kNoFunKey);
 
     if (serverSide) {
-        Log("Town Portals 2.0.9: server companion loaded");
+        Log("Town Portals 2.0.10: server companion loaded");
         return true;
     }
 
@@ -2832,7 +2836,7 @@ GREENEYE_MOD_START {
     portal::casting::Init(host);
     LogGraphicsAdapters();
 
-    Log("Town Portals 2.0.9: press T or LB+Y on a controller (OpenPortalKey in town-portal.ini) to open a portal to your Preferred Spawn Flame Altar");
+    Log("Town Portals 2.0.10: press T or LB+Y on a controller (OpenPortalKey in town-portal.ini) to open a portal to your Preferred Spawn Flame Altar");
     return true;
 }
 

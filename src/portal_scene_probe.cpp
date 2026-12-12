@@ -49,10 +49,14 @@ using ProjectionDescFn=void* (*)(void*,const void*,float);
 using ProjectionMatrixFn=void (*)(float*,const void*);
 ProjectionDescFn g_projectionDesc{};
 ProjectionMatrixFn g_projectionMatrix{};
-void* g_projectionCaller{};
+void* g_projectionCaller{};void* g_projectionCaller2{};
 // nearDistance: when above 0, the view's near plane is moved out to that distance instead of
 // the oblique clip at plane (see ProjectionMatrixHook).
-struct ClipScope {bool active{};math::Plane plane{};float nearDistance{};};
+struct ClipScope {bool active{};math::Plane plane{};float nearDistance{};bool oblique{};};
+// Under the angled cut the camera still tells the game's other passes (lighting, fog, effects: a pixel's
+// distance is near / depth) the nearest point of the opening, as the square cut does: the cut's depth is about 1
+// over the opening, so distances are right there (with the camera's own 0.01 every light and flame of the far
+// side was out of reach, 2026-11-10).
 thread_local ClipScope g_clipScope{};
 std::atomic<uint64_t> g_exitClipFrames{},g_exitClipRejected{};
 bool g_exitClipEnabled=true,g_forceCameraCut{};
@@ -1688,6 +1692,7 @@ Attachment InspectImage(const ImageView& image) {
     return out;
 }
 #include "portal_snapshot_gpu.inl"
+#include "portal_brick_shader.inl"
 struct Capture {
     uint64_t tick{},scene{},context{};
     uint32_t thread{},width{},height{};
@@ -1864,11 +1869,32 @@ void* ProjectionDescHook(void* output,const void* camera,float aspect) {
     return g_projectionDesc(output,camera,aspect);
 }
 void ProjectionMatrixHook(float* output,const void* description) {
-    const bool ownedCall=g_clipScope.active&&_ReturnAddress()==g_projectionCaller;
+    // The far view builds four perspective projections (12-09 build: from exe+0x12ed15, 0x1c0c51, 0x166720,
+    // 0xf8c8d2). Only the first two are cut: with one of them alone grass at the far camera stood in the
+    // portal; cutting all four smeared the picture (user's videos and screenshots, 2026-12-11).
+    const bool ownedCall=g_clipScope.active&&(_ReturnAddress()==g_projectionCaller||(g_projectionCaller2&&_ReturnAddress()==g_projectionCaller2));
     greeneye::Lease lease;
     g_projectionMatrix(output,description);
+#ifdef TOWN_PORTAL_DEV
+    // Dev: every caller seen while the far view renders (its exe offset, the description's kind), once each.
+    if(lease&&g_clipScope.active){
+        static uintptr_t seen[16]{};static int count=0;
+        const uintptr_t at=reinterpret_cast<uintptr_t>(_ReturnAddress());
+        bool known=false;for(int i=0;i<count;++i)known|=seen[i]==at;
+        if(!known&&count<16){
+            seen[count++]=at;
+            char line[160]{};
+            std::snprintf(line,sizeof(line),"Town Portal (dev): projection built during the far view from exe+0x%llx, kind %u%s",
+                (unsigned long long)(at-reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))),*static_cast<const uint32_t*>(description),ownedCall?" (cut)":"");
+            greeneye::Host()->log(line);
+        }
+    }
+#endif
     if(lease&&ownedCall&&*static_cast<const uint32_t*>(description)==0){
-        if(g_clipScope.nearDistance>0){
+        if(g_clipScope.oblique){
+            if(math::ClipReverseZ(output,g_clipScope.plane))++g_exitClipFrames;else ++g_exitClipRejected;
+        }
+        else if(g_clipScope.nearDistance>0){
             // The near plane moved out to the exit, keeping the projection an ordinary one
             // (column-major, reverse depth: depth = [10] z + [14] over w = z, so the near plane
             // is at z = [14] / (1 - [10]); both scale with it while the far plane is far off).
@@ -1944,12 +1970,19 @@ void RenderWithExitPlane(void* result,void* context,void* input,void* target,
             // The near plane's distance: the nearest point of the exit's opening that this
             // camera has in its frame (outline points, and where the frame's centre and
             // corners meet the opening), a little less. Camera space: z forward.
+            // The exact cut, the exit's own plane (dev: tools/exit-clip.oblique), needs the voxel shading
+            // changed at the game's start (portal_brick_shader.inl). Otherwise the near plane square to the
+            // camera, at the nearest point of the opening (looking down at a portal, ground on the near side
+            // of the exit can show below it).
             static uint64_t obliqueChecked=0;static bool oblique=false;
             if(const uint64_t now=GetTickCount64();now-obliqueChecked>1000){
                 obliqueChecked=now;
-                oblique=DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\exit-clip.oblique");
+                // (Not by itself yet: with the voxel shading changed and the near distance given, many far
+                // frames still came out black, 2026-12-12 recording5; only the dev flag turns it on.)
+                oblique=DevFlagExists(L"C:\\Mods\\Enshrouded\\TownPortal\\tools\\exit-clip.oblique")&&brick_shader::Fixed();
             }
-            if(!oblique){
+            g_clipScope.oblique=oblique;
+            {
                 float fov=1.f;std::memcpy(&fov,mapped+0x78,sizeof(fov));
                 const float tanY=std::tan(std::clamp(fov,0.05f,2.8f)*0.5f)*1.05f,tanX=tanY*OwnedAspect();
                 const math::Vec3 right{end.rx,0,end.rz};
@@ -1974,6 +2007,21 @@ void RenderWithExitPlane(void* result,void* context,void* input,void* target,
                     if(u*u+v*v<=1.f)nearest=std::min(nearest,t);
                 }
                 if(nearest<1e8f)g_clipScope.nearDistance=std::max(0.05f,nearest-0.05f);
+#ifdef TOWN_PORTAL_DEV
+                // Dev: once a second, how far the carried camera stands from the exit and where its cut is.
+                static uint64_t cutLogged=0;static uint64_t appliedThen=0,rejectedThen=0;
+                if(const uint64_t now=GetTickCount64();now-cutLogged>1000){
+                    cutLogged=now;
+                    const math::Vec3 off=position-center;
+                    const uint64_t applied=g_exitClipFrames.load(),rejected=g_exitClipRejected.load();
+                    char line[260]{};
+                    std::snprintf(line,sizeof(line),"Town Portal (dev): exit cut: camera %.2f m from the exit (%.2f behind its plane), cut at %.2f m, clip applied %llu rejected %llu",
+                        std::sqrt(math::Dot(off,off)),-math::Dot(normal,off),g_clipScope.nearDistance,
+                        (unsigned long long)(applied-appliedThen),(unsigned long long)(rejected-rejectedThen));
+                    appliedThen=applied;rejectedThen=rejected;
+                    greeneye::Host()->log(line);
+                }
+#endif
             }
         }
         g_ownedAspectNow=OwnedAspect();
@@ -5867,6 +5915,43 @@ uint8_t* ProbeAt(int index) {
     return on ? T.probe[index] : nullptr;
 }
 }
+// Where the renderer builds the frame's projection (the call ProjectionMatrixHook cuts): its return address.
+// It was a fixed address of the 11-02 build (exe+0x12d372), so from the 12-01 update on no far view was
+// cut at all: walls and roof beams behind the far end stood in the portal and inside a wall it went black
+// (user's videos, 2026-12-11; exit cut log "applied 0"). Now found by its shape (below). The 12-09 build has
+// two such renderer calls (exe+0x12ed10 and exe+0x1c0c4c): both are taken, the hook only cuts while the far
+// view itself renders (g_clipScope).
+void* FindProjectionCaller(uint8_t* descFn,void** second) {
+    // call descFn; lea rcx,[rbp+A]; call B; lea rdx,[rbp+X]; lea rcx,[rbp+Y]; call matrix. The last call's target
+    // is not checked: another mod (the map's live view) may redirect it. The first one is anchored on the
+    // projection description function, whose own entry is hooked in place (its callers stay as they are).
+    *second=nullptr;
+    if(!descFn)return nullptr;
+    __try {
+        auto* module=reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+        auto* dos=reinterpret_cast<IMAGE_DOS_HEADER*>(module);
+        auto* nt=reinterpret_cast<IMAGE_NT_HEADERS64*>(module+dos->e_lfanew);
+        auto* section=IMAGE_FIRST_SECTION(nt);
+        void* found=nullptr;int count=0;
+        auto lea=[](const uint8_t* q,uint8_t reg){return q[0]==0x48&&q[1]==0x8D&&q[2]==reg&&q[5]==0&&q[6]==0;};
+        for(unsigned s=0;s<nt->FileHeader.NumberOfSections;++s,++section){
+            if(!(section->Characteristics&IMAGE_SCN_MEM_EXECUTE))continue;
+            uint8_t* begin=module+section->VirtualAddress;
+            const size_t size=section->Misc.VirtualSize;
+            for(size_t i=0;i+36<=size;++i){
+                uint8_t* p=begin+i; // the call to the description function
+                if(p[0]!=0xE8)continue;
+                int32_t rel;std::memcpy(&rel,p+1,4);
+                if(p+5+rel!=descFn)continue;
+                if(!lea(p+5,0x8D)||p[12]!=0xE8||!lea(p+17,0x95)||!lea(p+24,0x8D)||p[31]!=0xE8)continue;
+                if(count==0)found=p+36;else if(count==1)*second=p+36;
+                ++count;
+            }
+        }
+        if(count<1||count>2){*second=nullptr;return nullptr;}
+        return found;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {return nullptr;}
+}
 bool Init(const GreeneyeHost* host) {
     // Layout probes must fail closed when the game's layout may have moved: every native function
     // and every layout guard has to match (portal_natives.h), on any build.
@@ -6047,13 +6132,15 @@ bool Init(const GreeneyeHost* host) {
     }
 #endif
     if(!rootEntry||!createEntry||!bindEntry||!destroyEntry||!tickEntry||!projectionEntry||!projectionMatrixEntry) return false;
-    g_projectionCaller=natives::At(0x12d372);
+    g_projectionCaller=FindProjectionCaller(projectionEntry,&g_projectionCaller2);
+    host->log(g_projectionCaller2?"Town Portal: live view: exit cut call sites found":g_projectionCaller?"Town Portal: live view: one exit cut call site found":"Town Portal: live view: exit cut call site not found; the far view is drawn without its exit cut");
     // First 15 bytes end at movaps [rsp+20],xmm6; no relative operands.
     g_projectionDesc=reinterpret_cast<ProjectionDescFn>(host->hook(projectionEntry,reinterpret_cast<void*>(ProjectionDescHook),15,nullptr,0));
     if(!g_projectionDesc)return false;
     // Verified 16-byte prologue ends at lea rbp,[rax-38], no relative operands.
     g_projectionMatrix=reinterpret_cast<ProjectionMatrixFn>(host->hook(projectionMatrixEntry,reinterpret_cast<void*>(ProjectionMatrixHook),16,nullptr,0));
     if(!g_projectionMatrix)return false;
+    brick_shader::Install(host); // the exact exit cut (applies to the shader modules made from the next game start)
     // All five spans were disassembled from the pinned executable. Each ends
     // before a relative branch/load and contains only relocatable instructions.
     g_rootCreate=reinterpret_cast<CreateFn>(host->hook(rootEntry,reinterpret_cast<void*>(RootCreateHook),15,nullptr,0));
