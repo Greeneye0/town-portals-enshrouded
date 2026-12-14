@@ -400,7 +400,7 @@ vec3 CastEffect(vec3 eye,vec3 ray,float sceneT,float form,float time,float rim) 
         for(int i=0;i<22;++i) {
             float fi=float(i);
             float ph=fract(time*0.55+fi*0.618);
-            float a=fi*2.39996+time*0.4;
+            float a=fi*2.39996-time*0.4; // (round the rim the arm's way)
             vec3 T=RimPoint(a,rim);
             vec3 M=(H+T)*0.5+vec3(0.0,0.45,0.0)+n1*(Hash(fi)-0.5)*0.6;
             float spin=fi*1.7+time*4.0;
@@ -648,7 +648,9 @@ void main() {
         vec3 normal=normalize(p/(axes*axes));
         float facing=abs(dot(normal,dir));
         vec2 uv=p.xy/kMetres.xy;            // full-size portal units, rim at kRim
-        float radius=length(uv)/s, angle=atan(uv.y,uv.x);
+        // (angles counted the other way round: the portal turns as the caster's arm circles, counter-clockwise
+        // as the player sees it; it formed and swirled clockwise, Duchana on Nexus, 2026-12-13)
+        float radius=length(uv)/s, angle=atan(-uv.y,uv.x);
         // Same palette as the cached HUD texture (portal_render.cpp BuildFrames).
         float flow=0.5+0.5*sin(radius*22.0-angle*3.0-t*2.0+0.65*sin(angle*6.0+t));
         float strands=pow(0.5+0.5*sin(angle*5.0+t-radius*29.0),8.0)*radius*radius*radius;
@@ -752,7 +754,7 @@ void main() {
     float planeCover=plane.z>0.0&&plane.w>=0.0&&plane.w<=1.0?Visible(plane.w,depthUv):0.0;
     if(planeCover>0.0) {
         vec2 uv=plane.xy/plane.z*1.16;
-        float reach=length(uv), angle=atan(uv.y,uv.x);
+        float reach=length(uv), angle=atan(-uv.y,uv.x); // (the same way round as the arm, see the surface)
         if(reach<=1.7) {
             vec3 p=AT(plane.w);
             float side=smoothstep(0.05,0.3,abs(normalize(AT(min(plane.w+0.001,1.0))-p+1e-9).z));

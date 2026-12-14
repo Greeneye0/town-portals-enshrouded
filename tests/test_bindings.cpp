@@ -53,6 +53,12 @@ int main() {
     CHECK(k.custom && k.count == 0);
     // The gamepad: Y unless the file binds another button.
     CHECK(PadInteractFromSettings("").buttons == 0x8000);
+    // The presets (the file's list is Custom's): A on FaceTop, B on FaceLeft, whatever the list says.
+    CHECK(PadInteractFromSettings("{\"input\":{\"gamepad\":{\"selectedPresetId\":\"PresetA\",\"bindings\":{\"customBasePresetId\":\"PresetB\",\"gameplay\":[]}}}}").buttons == 0x8000);
+    CHECK(PadInteractFromSettings("{\"input\":{\"gamepad\":{\"selectedPresetId\":\"PresetB\",\"bindings\":{\"gameplay\":[{\"id\":\"ContextualAction\",\"action\":{\"primary\":{\"operation\":{\"id\":\"FaceBottom\"}}}}]}}}}").buttons == 0x4000);
+    // Custom: its own binding, else the preset it came from.
+    CHECK(PadInteractFromSettings("{\"input\":{\"gamepad\":{\"selectedPresetId\":\"Custom\",\"bindings\":{\"customBasePresetId\":\"PresetB\",\"gameplay\":[{\"id\":\"ContextualAction\",\"action\":{\"primary\":{\"operation\":{\"type\":\"Invalid\",\"id\":\"\"}}}}]}}}}").buttons == 0x4000);
+    CHECK(PadInteractFromSettings("{\"input\":{\"gamepad\":{\"selectedPresetId\":\"Custom\",\"bindings\":{\"customBasePresetId\":\"PresetB\",\"gameplay\":[{\"id\":\"ContextualAction\",\"action\":{\"primary\":{\"operation\":{\"id\":\"DpadUp\"}}}}]}}}}").buttons == 0x0001);
     CHECK(PadInteractFromSettings("{\"input\":{\"gamepad\":{\"bindings\":{\"gameplay\":[]}}}}").buttons == 0x8000);
     Keys::Pad pad = PadInteractFromSettings("{\"input\":{\"gamepad\":{\"bindings\":{\"gameplay\":[{\"id\":\"ContextualAction\",\"action\":{\"primary\":{\"operation\":{\"type\":\"Button\",\"id\":\"FaceLeft\"}}}}]}}}}");
     CHECK(pad.buttons == 0x4000 && !pad.leftTrigger && !pad.rightTrigger);

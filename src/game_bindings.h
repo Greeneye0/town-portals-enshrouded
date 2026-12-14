@@ -188,14 +188,23 @@ inline bool FindPadButtons(const Json& node, Keys::Pad& pad) {
     for (const auto& member : node.members) found |= FindPadButtons(member.second, pad);
     return found;
 }
-// The game's Interact on a gamepad from the same file: FaceTop (Y) unless it was rebound.
+// The game's Interact on a gamepad from the same file. The file holds bindings only for the Custom scheme;
+// the two presets are the game's own: Preset A has Contextual Action on FaceTop (Y, triangle), Preset B on
+// FaceLeft (X, square) (Controller Bindings screen, 2026-12-13). Auto took Y for both, so on Preset B
+// portals did not answer the pad until InteractKey named Pad:X (Duchana on Nexus, 2026-12-13).
 inline Keys::Pad PadInteractFromSettings(std::string_view text) {
     Keys::Pad fallback{};
     Json root;
     if (text.empty() || !Parser(text).Parse(root)) return fallback;
     const Json* input = root.Get("input");
     const Json* gamepad = input ? input->Get("gamepad") : nullptr;
+    const Json* preset = gamepad ? gamepad->Get("selectedPresetId") : nullptr;
+    if (preset && preset->text == "PresetB") fallback.buttons = 0x4000; // FaceLeft
+    if (preset && (preset->text == "PresetA" || preset->text == "PresetB")) return fallback; // a preset: the file's list is Custom's
     const Json* bindings = gamepad ? gamepad->Get("bindings") : nullptr;
+    // Custom: what it was copied from is the fallback for an action it leaves unbound.
+    const Json* base = bindings ? bindings->Get("customBasePresetId") : nullptr;
+    if (base && base->text == "PresetB") fallback.buttons = 0x4000;
     const Json* gameplay = bindings ? bindings->Get("gameplay") : nullptr;
     if (!gameplay || gameplay->kind != Json::array) return fallback;
     for (const char* name : {"ContextualAction", "ContextualAction_Tap"}) {
