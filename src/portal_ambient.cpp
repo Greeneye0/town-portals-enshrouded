@@ -12,6 +12,7 @@
 #include "portal_types.h"
 #include "greeneye.h"
 
+#include "kiln_controls.h"
 #include <windows.h>
 #include <xaudio2.h>
 #include <algorithm>
@@ -48,7 +49,7 @@ std::wstring GameFolder() {
 
 // 16-bit PCM WAV, mixed down to mono.
 bool LoadLoop() {
-    const std::wstring file = GameFolder() + L"greeneye\\town-portal\\portal-ambient.wav";
+    const std::wstring file = kiln_controls::assets + L"portal-ambient.wav";
     FILE* f = _wfopen(file.c_str(), L"rb");
     if (!f) return false;
     std::vector<uint8_t> data;

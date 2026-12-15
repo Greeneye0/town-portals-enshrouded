@@ -1,6 +1,7 @@
 #include <string>
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "kiln_controls.h"
 #include <windows.h>
 #include <mmsystem.h>
 #include "layout_table.h"
@@ -630,7 +631,8 @@ void LoadMap() {
     wchar_t path[MAX_PATH]{};
     GetModuleFileNameW(nullptr, path, MAX_PATH);
     if (auto* slash = wcsrchr(path, L'\\')) slash[1] = 0;
-    wcscat_s(path, L"greeneye\\town-portal\\map\\map.jpg");
+    wcscpy_s(path,kiln_controls::assets.c_str());
+    wcscat_s(path, L"map\\map.jpg");
     std::vector<uint8_t> rgba;
     uint32_t w = 0, h = 0;
     if (!defaults::LoadRgba(path, w, h, rgba) || w != h || w > 2048) {
@@ -761,7 +763,8 @@ bool LoadLetteredMap(text::Lang language) {
     GetModuleFileNameW(nullptr, path, MAX_PATH);
     if (auto* slash = wcsrchr(path, L'\\')) slash[1] = 0;
     std::swprintf(file, std::size(file), L"map-%hs.jpg", text::kCodes[size_t(language)]);
-    wcscat_s(path, L"greeneye\\town-portal\\map\\");
+    wcscpy_s(path,kiln_controls::assets.c_str());
+    wcscat_s(path, L"map\\");
     wcscat_s(path, file);
     std::vector<uint8_t> rgba;
     uint32_t w = 0, h = 0;
@@ -1729,7 +1732,8 @@ std::vector<uint8_t> ReadVoiceFile(const char* voice, const char* language, cons
     GetModuleFileNameW(nullptr, path, MAX_PATH);
     if (auto* slash = wcsrchr(path, L'\\')) slash[1] = 0;
     wchar_t file[160]{};
-    swprintf_s(file, L"greeneye\\town-portal\\voice\\%hs\\%hs\\%hs_%d.wav", voice, language, line, take);
+    wcscpy_s(path,kiln_controls::assets.c_str());
+    swprintf_s(file, L"voice\\%hs\\%hs\\%hs_%d.wav", voice, language, line, take);
     wcscat_s(path, file);
     std::vector<uint8_t> data;
     if (FILE* f = _wfopen(path, L"rb")) {

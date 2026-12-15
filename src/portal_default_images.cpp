@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "kiln_controls.h"
 #include <windows.h>
 #include <wincodec.h>
 #include "greeneye.h"
@@ -37,13 +38,13 @@ std::shared_ptr<sharing::Image> Decode(int region,bool night) {
     wchar_t exe[MAX_PATH]{};GetModuleFileNameW(nullptr,exe,MAX_PATH);
     if(auto* slash=wcsrchr(exe,L'\\'))slash[1]=0;
     wchar_t name[64]{};
-    std::wstring path(exe);
+    std::wstring path=kiln_controls::assets;
     if(region>=kRegions){ // the easter egg's places (portal_easter.h)
         std::swprintf(name,64,L"%s.jpg",easter::kFiles[region-kRegions]);
-        path+=L"greeneye\\town-portal\\easter\\";
+        path+=L"easter\\";
     }else{
         std::swprintf(name,64,L"%s-%s.jpg",kRegionFiles[region],night?L"night":L"day");
-        path+=L"greeneye\\town-portal\\biomes\\";
+        path+=L"biomes\\";
     }
     path+=name;
     std::vector<uint8_t> rgba;uint32_t width{},height{};

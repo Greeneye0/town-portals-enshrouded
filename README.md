@@ -67,3 +67,9 @@ glslang), `tools/map/*.py` (the loading-screen map, its labels and warp),
 ## License
 
 MIT, see [LICENSE](LICENSE). Enshrouded is © Keen Games; this is an unofficial fan mod.
+
+## Optional Kiln download
+
+Use the standard ZIP for a standalone install. For Kiln, import the Kiln ZIP with the Greeneye runtime installed and enable both entries on the client. Choose one installation method. For a dedicated server use the server folder in the standard ZIP.
+
+Run `kiln/build.ps1` with the .NET SDK and Kiln installed to build the optional controls. The standalone build needs neither.

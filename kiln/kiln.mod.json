@@ -1,0 +1,10 @@
+{
+  "id": "town-portal-controls",
+  "name": "Town Portals",
+  "author": "GreeneyeDS",
+  "side": "client",
+  "apiVersion": "0.2",
+  "version": "2.0.12",
+  "entryAssembly": "TownPortalControls.dll",
+  "description": "Open a portal to your Flame Altar and travel back when you're ready."
+}

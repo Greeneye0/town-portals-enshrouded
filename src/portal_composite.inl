@@ -134,7 +134,7 @@ bool CompositeAllowed() {
         wchar_t path[MAX_PATH]{};
         GetModuleFileNameW(nullptr,path,MAX_PATH);
         if(auto* slash=wcsrchr(path,L'\\'))slash[1]=0;
-        wcscat_s(path,L"greeneye\\town-portal\\gpu-composite.disabled");
+        wcscpy_s(path,kiln_controls::saves.c_str());wcscat_s(path,L"gpu-composite.disabled");
         allowed=GetFileAttributesW(path)==INVALID_FILE_ATTRIBUTES;
     }
     return allowed!=0;

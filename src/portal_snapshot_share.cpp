@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "kiln_controls.h"
 #include <windows.h>
 #include <bcrypt.h>
 #pragma comment(lib,"bcrypt.lib")
@@ -63,7 +64,7 @@ std::deque<std::shared_ptr<Image>> g_outgoing,g_incoming;
 bool Flag(const wchar_t* name){
     wchar_t path[MAX_PATH]{};GetModuleFileNameW(nullptr,path,MAX_PATH);
     if(auto* slash=wcsrchr(path,L'\\'))slash[1]=0;
-    wcscat_s(path,L"greeneye\\town-portal\\");wcscat_s(path,name);
+    wcscpy_s(path,kiln_controls::assets.c_str());wcscat_s(path,name);
     return GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES;
 }
 void Work(uint64_t account,uint64_t epoch){

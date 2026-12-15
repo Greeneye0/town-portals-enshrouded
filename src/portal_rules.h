@@ -3,6 +3,7 @@
 // [Portals] are server rules: the host reads its own file (beside a dedicated server, or the
 // hosting player's game); clients get the host's rules over the hidden protocol channel
 // (/tph2 asks, /tps2 answers) and follow them. [Controls] are each player's own.
+#include "kiln_controls.h"
 #include <windows.h>
 #include <atomic>
 #include <cstdint>
@@ -25,6 +26,7 @@ inline constexpr std::string_view kAsk = "/tph2";
 inline constexpr std::string_view kAnswerPrefix = "/tps2 ";
 
 inline std::wstring Path() {
+    if(!kiln_controls::saves.empty())return kiln_controls::saves+L"town-portal.ini";
     wchar_t path[MAX_PATH]{};
     GetModuleFileNameW(nullptr, path, MAX_PATH);
     if (auto* slash = wcsrchr(path, L'\\')) slash[1] = 0;
@@ -213,7 +215,7 @@ inline std::string NarrowValue(const wchar_t* value) {
 // The binding that opens this player's portal (T and LB+Y unless set), read again at most once a
 // second. A value from before the shared format that only ParseKey knows (a punctuation key of this
 // keyboard layout) still counts, with the default controller button.
-inline greeneye::input::Binding OpenPortalBinding() {
+inline greeneye::input::Binding FileCast() {
     using namespace greeneye::input;
     static const Binding fallback = MakeBinding("T, Pad:LB+Y");
     static Binding binding = fallback;
@@ -231,6 +233,12 @@ inline greeneye::input::Binding OpenPortalBinding() {
         }
     }
     return binding;
+}
+
+inline greeneye::input::SharedBinding castOverride;
+inline std::atomic<bool> overrideActive{false};
+inline greeneye::input::Binding OpenPortalBinding(){
+    return overrideActive.load()?castOverride.Get():FileCast();
 }
 
 // The keys that use a portal: InteractKey in the .ini, or with Auto (the default) the game's own
@@ -436,7 +444,7 @@ inline Rules Current(bool hostsWorld) {
 // own loader.log: which build the host runs and which switches are in force there. A new
 // message, as 2.0.2 clients reject a rules answer (/tps2) with more than their three bits.
 // A host of 2.0.2 or older never answers.
-inline constexpr char kModVersion[] = "2.0.11";
+inline constexpr char kModVersion[] = "2.0.12";
 inline constexpr std::string_view kInfoAsk = "/tph3";
 inline constexpr std::string_view kInfoPrefix = "/tps3 ";
 struct HostInfo { char version[16]{}; uint32_t bits = 7; };

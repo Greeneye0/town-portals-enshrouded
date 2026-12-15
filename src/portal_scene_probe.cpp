@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "kiln_controls.h"
 #include "portal_build.h"
 #include "portal_natives.h"
 #include "portal_quality.h"
@@ -4954,7 +4955,7 @@ bool InFrameEnabled(uint64_t now) {
         wchar_t folder[MAX_PATH]{},path[MAX_PATH]{};
         GetModuleFileNameW(nullptr,folder,MAX_PATH);
         if(auto* slash=wcsrchr(folder,L'\\'))slash[1]=0;
-        wcscat_s(folder,L"greeneye\\town-portal\\");
+        wcscpy_s(folder,kiln_controls::saves.c_str());
         wcscpy_s(path,folder);wcscat_s(path,L"inframe.disabled");
         enabled=GetFileAttributesW(path)==INVALID_FILE_ATTRIBUTES;
 #ifdef TOWN_PORTAL_DEV

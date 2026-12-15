@@ -1,4 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
+#include "kiln_controls.h"
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
@@ -59,7 +60,7 @@ std::wstring GuardPath() {
     wchar_t path[MAX_PATH]{};
     GetModuleFileNameW(nullptr, path, MAX_PATH);
     if (auto* slash = wcsrchr(path, L'\\')) slash[1] = 0;
-    return std::wstring(path) + L"greeneye\\town-portal\\untested-build.txt";
+    return kiln_controls::saves+L"untested-build.txt";
 }
 uint32_t Stamp() {
     auto* exe = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));

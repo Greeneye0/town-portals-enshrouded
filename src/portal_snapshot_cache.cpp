@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "kiln_controls.h"
 #include <windows.h>
 #include "greeneye.h"
 #include "portal_snapshot_cache.h"
@@ -23,7 +24,7 @@ std::wstring Path(const Key& key,const wchar_t* suffix=L"") {
     if(auto* slash=wcsrchr(exe,L'\\'))slash[1]=0;
     wchar_t name[96]{};FileName(key,name,96);
     std::wstring path(exe);
-    path+=L"greeneye\\town-portal\\";
+    path=kiln_controls::saves;
     path+=name;
     path+=suffix;
     return path;

@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "kiln_controls.h"
 #include <windows.h>
 #include <Xinput.h>
 #include <dxgi.h>
@@ -2175,7 +2176,32 @@ void RunGameplayTick(void* app, std::vector<portal::PortalInstance>& outPortals,
     // not reach a portal beside the body, nor be kept from the game by its prompt (2026-11-03).
     uint64_t actorStates{};
     const bool dead = portal::casting::SnapshotActorStates(gameClient, actorStates) && portal::snapshot::ActorDead(actorStates);
-    bool canAcceptHotkeys = inPlayHud && focused && !textActive && !travelling && !dead;
+    auto& controls=kiln_controls::link;
+    if(controls.Poll("town-portal")){
+        controls.Field(1,controls.enabled);
+        bool voice=portal::rules::VoiceFeedback();
+        if(controls.Field(2,voice))
+            WritePrivateProfileStringW(L"Controls",L"VoiceFeedback",voice?L"true":L"false",portal::rules::Path().c_str());
+        auto ini=portal::rules::Path();
+        wchar_t mode[32]{};
+        GetPrivateProfileStringW(L"Controls",L"PortalQuality",L"Auto",mode,32,ini.c_str());
+        int quality=!_wcsicmp(mode,L"Low")?1:!_wcsicmp(mode,L"High")?2:0;
+        if(controls.Field(3,quality,0,2))
+            WritePrivateProfileStringW(L"Controls",L"PortalQuality",quality==1?L"Low":quality==2?L"High":L"Auto",ini.c_str());
+        int colour=portal::rules::PreferredColour()+1;
+        if(controls.Field(4,colour,0,16)){
+            const char* name=colour?portal::colors::kNames[colour-1]:"Auto";
+            std::wstring value(name,name+strlen(name));
+            WritePrivateProfileStringW(L"Controls",L"PortalColor",value.c_str(),ini.c_str());
+        }
+        auto file=portal::rules::FileCast();
+        auto effective=file;
+        controls.Key(0,file,effective);
+        portal::rules::castOverride.Set(effective);
+        portal::rules::overrideActive=controls.online;
+        controls.Done();
+    }
+    bool canAcceptHotkeys = controls.enabled && inPlayHud && focused && !textActive && !travelling && !dead;
     if (focused) InstallKeyHook();
 
     // The cast key (OpenPortalKey in town-portal.ini, T and LB+Y by default): a tap opens a portal when
@@ -2750,6 +2776,8 @@ GREENEYE_MOD_START {
         return false;
     }
     greeneye::UseHost(host);
+    kiln_controls::Storage(host->modDir,"town-portal");
+    kiln_controls::Import(L"town-portal.ini");
 
     auto* exe = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + reinterpret_cast<IMAGE_DOS_HEADER*>(exe)->e_lfanew);
@@ -2781,7 +2809,7 @@ GREENEYE_MOD_START {
     portal::rules::AddPortalsKey(L"NoFun", portal::rules::kNoFunKey);
 
     if (serverSide) {
-        Log("Town Portals 2.0.11: server companion loaded");
+        Log("Town Portals 2.0.12: server companion loaded");
         return true;
     }
 
@@ -2836,7 +2864,7 @@ GREENEYE_MOD_START {
     portal::casting::Init(host);
     LogGraphicsAdapters();
 
-    Log("Town Portals 2.0.11: press T or LB+Y on a controller (OpenPortalKey in town-portal.ini) to open a portal to your Preferred Spawn Flame Altar");
+    Log("Town Portals 2.0.12: press T or LB+Y on a controller (OpenPortalKey in town-portal.ini) to open a portal to your Preferred Spawn Flame Altar");
     return true;
 }
 
