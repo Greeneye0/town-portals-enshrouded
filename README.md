@@ -1,12 +1,28 @@
 # Town Portals for Enshrouded
 
+Open a portal to your Flame Altar and travel back when you are ready.
+
+## One ZIP for standalone and Kiln
+
+Download **TownPortals-2.0.12.zip** from [Releases](https://github.com/Greeneye0/town-portals-enshrouded/releases/latest). Kiln is optional. Choose one method.
+
+**Standalone** — Close the game and copy `dbgcore.dll` and the `greeneye` folder beside `enshrouded.exe`. Skip the `kiln` folder. Keep existing settings and saves. On Linux or Steam Deck, follow `LINUX.txt`. For a dedicated server, copy `dbgcore.dll` beside `enshrouded_server.exe` and put `mod.json` and `town-portal.dll` in `greeneye/town-portal`. Each player also installs the mod.
+
+**Kiln** — Close the game. In your Kiln profile, choose **Add Mod** and select the unopened ZIP. Keep both entries enabled, even if their names match. Greeneye runs the mod and Kiln provides the controls. Kiln includes the Greeneye runtime by default. If you disabled it, include it again in the runtime installer. Launch through Kiln and enter a world before checking or changing settings. The main menu may show defaults until the first sync.
+
+### Switching from standalone to Kiln
+
+Back up `greeneye/town-portal` outside the game folder and leave the original folder in place. Keep the settings and player data. If moving all your manually installed Greeneye mods, move their standalone Greeneye loader (`dbgcore.dll` on Windows) to the backup before launching. Leave unrelated DLLs alone. If other mods still rely on that loader, check their requirements first. Follow the Kiln steps above and check your settings before cleaning up.
+
+If you already used **Add Mod**, import the universal ZIP into the same profile. Keep both current entries enabled. Removing the Greeneye entry leaves only the controls.
+
 *Saving your ass since 2026.*
 
 Open a portal home from anywhere. Press **T**: after a short cast, a portal opens in front of you
 and its twin beside your preferred Flame Altar. Step through, travel home, and come back the
 same way. Multiplayer, every text in Enshrouded's 15 languages.
 
-Download and full player notes: [Nexus Mods](https://www.nexusmods.com/enshrouded/mods/) ·
+Download and full player notes: [Nexus Mods](https://www.nexusmods.com/enshrouded/mods/255) ·
 the release zip on this repository's Releases page.
 
 ## Features
@@ -68,8 +84,6 @@ glslang), `tools/map/*.py` (the loading-screen map, its labels and warp),
 
 MIT, see [LICENSE](LICENSE). Enshrouded is © Keen Games; this is an unofficial fan mod.
 
-## Optional Kiln download
-
-Use the standard ZIP for a standalone install. For Kiln, import the Kiln ZIP with the Greeneye runtime installed and enable both entries on the client. Choose one installation method. For a dedicated server use the server folder in the standard ZIP.
+## Building the optional controls
 
 Run `kiln/build.ps1` with the .NET SDK and Kiln installed to build the optional controls. The standalone build needs neither.
