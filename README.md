@@ -8,7 +8,7 @@ Download **TownPortals-2.0.12.zip** from [Releases](https://github.com/Greeneye0
 
 **Standalone** — Close the game and copy `dbgcore.dll` and the `greeneye` folder beside `enshrouded.exe`. On Linux or Steam Deck, follow `LINUX.txt`. For a dedicated server, copy `dbgcore.dll` beside `enshrouded_server.exe` and put `mod.json` and `town-portal.dll` in `greeneye/town-portal`. Each player also installs the mod.
 
-**Kiln** — Close the game. In your Kiln profile, choose **Add Mod** and select the unopened ZIP. Keep both entries enabled, even if their names match. Greeneye runs the mod and Kiln provides the controls. Kiln includes the Greeneye runtime by default. If you disabled it, include it again in the runtime installer. Launch through Kiln and enter a world before checking or changing settings. The main menu may show defaults until the first sync.
+**Kiln** — Close the game. In your Kiln profile, choose **Add Mod** and select the unopened ZIP. Keep the Greeneye entry enabled to run the mod. Enable **Town Portals - Optional Kiln Settings** to use Kiln’s controls, or turn off just that entry for the original controls. Kiln includes the Greeneye runtime by default. If you disabled it, include it again in the runtime installer. Launch through Kiln and enter a world before checking or changing settings. The main menu may show defaults until the first sync.
 
 ### Switching from standalone to Kiln
 
@@ -16,7 +16,7 @@ Download **TownPortals-2.0.12.zip** from [Releases](https://github.com/Greeneye0
 2. On Windows, if you're moving all your Greeneye mods to Kiln, move the standalone Greeneye loader (`dbgcore.dll`) out of the game folder. If another mod still needs it, leave it in place and check that mod's instructions before switching.
 3. Follow the Kiln steps above.
 
-**Already using Kiln?** Import the updated ZIP into the same profile with **Add Mod**. Leave both entries enabled.
+**Already using Kiln?** Import the updated ZIP into the same profile with **Add Mod**. Keep Greeneye enabled. Your Kiln settings entry can stay off if you prefer the original controls.
 
 *Saving your ass since 2026.*
 

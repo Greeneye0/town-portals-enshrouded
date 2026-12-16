@@ -1,8 +1,12 @@
 {
   "id": "town-portal-controls",
-  "name": "Town Portals",
+  "name": "Town Portals - Optional Kiln Settings",
   "author": "GreeneyeDS",
   "side": "client",
+  "settingsFor": {
+    "engine": "greeneye",
+    "id": "town-portal"
+  },
   "apiVersion": "0.2",
   "version": "2.0.12",
   "entryAssembly": "TownPortalControls.dll",
