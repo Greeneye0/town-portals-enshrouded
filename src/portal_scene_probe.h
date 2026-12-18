@@ -11,6 +11,7 @@ uint32_t LiveImage(const PortalInstance& portal,bool fieldSide,void* registry,ui
 // tint: the owner's colour (ABGR), see portal_colors.h.
 // The endpoint was drawn into the game's own frame this frame; the HUD draws nothing for it.
 constexpr uint32_t kDrawnInFrame=0xffffffffu;
+bool HasOwnPicture(const PortalInstance& portal,bool fieldSide);
 uint32_t CompositeImage(const PortalInstance& portal,bool fieldSide,uint32_t tint,void* registry,uint64_t now);
 uint32_t ProbeImage(void* registry,uint64_t now,uint32_t source=0);
 bool ProbeActive(uint64_t now);

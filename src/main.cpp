@@ -2194,6 +2194,12 @@ void RunGameplayTick(void* app, std::vector<portal::PortalInstance>& outPortals,
             std::wstring value(name,name+strlen(name));
             WritePrivateProfileStringW(L"Controls",L"PortalColor",value.c_str(),ini.c_str());
         }
+        // [Portals] LiveView is each player's own choice. The portal code rereads it every second.
+        static constexpr const wchar_t* kLiveViews[]={L"Auto",L"Full",L"Balanced",L"Fast",L"Off"};
+        GetPrivateProfileStringW(L"Portals",L"LiveView",L"Auto",mode,32,ini.c_str());
+        int live=0;
+        for(int i=1;i<5;++i)if(!_wcsicmp(mode,kLiveViews[i]))live=i;
+        if(controls.Field(5,live,0,4))WritePrivateProfileStringW(L"Portals",L"LiveView",kLiveViews[live],ini.c_str());
         auto file=portal::rules::FileCast();
         auto effective=file;
         controls.Key(0,file,effective);
@@ -2809,7 +2815,7 @@ GREENEYE_MOD_START {
     portal::rules::AddPortalsKey(L"NoFun", portal::rules::kNoFunKey);
 
     if (serverSide) {
-        Log("Town Portals 2.0.12: server companion loaded");
+        Log("Town Portals 2.0.13: server companion loaded");
         return true;
     }
 
@@ -2864,7 +2870,7 @@ GREENEYE_MOD_START {
     portal::casting::Init(host);
     LogGraphicsAdapters();
 
-    Log("Town Portals 2.0.12: press T or LB+Y on a controller (OpenPortalKey in town-portal.ini) to open a portal to your Preferred Spawn Flame Altar");
+    Log("Town Portals 2.0.13: press T or LB+Y on a controller (OpenPortalKey in town-portal.ini) to open a portal to your Preferred Spawn Flame Altar");
     return true;
 }
 

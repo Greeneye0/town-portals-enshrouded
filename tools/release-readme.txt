@@ -1,4 +1,4 @@
-Town Portals 2.0.7 for Enshrouded
+Town Portals 2.0.13 for Enshrouded
 Saving your ass since 2026.
 
 Open a portal home from anywhere. Press T: after a short cast, a portal opens in front
@@ -80,7 +80,7 @@ Dedicated server (server admin only)
    On a rented server, upload the same files next to enshrouded_server.exe with the
    host's file manager (if it lets you add DLL files).
 
-Check: greeneye\loader.log has a line with "Town Portals 2.0.7" (the server's says
+Check: greeneye\loader.log has a line with "Town Portals 2.0.13" (the server's says
 "server companion loaded").
 Install by hand: the zip has a client and a server folder, so Vortex can't install it.
 
@@ -115,6 +115,10 @@ SETTINGS: greeneye\town-portal\town-portal.ini (written on first start)
   PortalQuality=Auto     Auto, Low or High
   PortalColor=Auto       Auto, or a color: yellow, blue, red, green, purple, orange, cyan, pink, white, lime, teal, magenta, brown, navy, olive or maroon
 Picture sharing: delete greeneye\town-portal\share-snapshots.enabled to turn it off.
+
+CHANGES IN 2.0.13
+- Live view: a portal that is small on screen (far away) shows a still picture of the other side instead of drawing the world a second time, which saves performance. The live view comes back as you get closer and stays on at the portal. From a patch by Nero. Thanks, Nero!
+- Optional Kiln settings: pictures for Enabled, Quality and Live view.
 
 CHANGES IN 2.0.7
 - Sturdier against game updates. Town Portals (in the game and on a dedicated server) now

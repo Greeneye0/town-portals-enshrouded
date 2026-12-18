@@ -27,17 +27,24 @@ public enum PortalColorMode {
     [Swatch("#8C1E32")] Maroon
 }
 
+public enum LiveViewMode { Auto, [PreviewImage("previews/live-view.png", 384, 186, 24, 8)] Full, Balanced, Fast, [PreviewImage("previews/still-view.png", 384, 186, 24, 8)] Off }
+
 public sealed class AppearanceOptions
 {
-    [Comment("Low simplifies effects and removes portal lighting. High restores both. Auto follows game graphics. Set LiveView separately in town-portal.ini. Full shows movement on the other side. Off uses a still image that shifts as you move (parallax).")]
-    public PortalQualityMode Quality { get; set; } = PortalQualityMode.Auto;
     [Comment("Choose a preferred portal and map color. Auto uses join order. If taken, the host assigns another color.")]
     public PortalColorMode Color { get; set; } = PortalColorMode.Auto;
+    [Comment("Low simplifies effects and removes portal lighting. High restores both. Auto follows game graphics. The picture shows Low on the left and High on the right.")]
+    [PreviewImage("previews/quality.png")]
+    public PortalQualityMode Quality { get; set; } = PortalQualityMode.Auto;
+    [Comment("What you see through a portal. Full shows the other side live. Balanced leaves out its water and Fast also its bounced light for a higher frame rate. Off shows a still picture that shifts as you move. Auto goes live only with the Ultra preset on an NVIDIA card with 8 GB or more, because other cards can slow down or freeze.")]
+    [PreviewImage("previews/live-view.png", 384, 186, 24, 8)]
+    public LiveViewMode LiveView { get; set; } = LiveViewMode.Auto;
 }
 
 public sealed class Preferences
 {
 [Comment("Allow casting and using portals. Existing portals and multiplayer synchronization continue. Disable both launcher entries to skip loading next time.")]
+    [PreviewImage("previews/town-portal.png")]
     public bool Enabled { get; set; } = true;
     [Comment("Play a voice line when a portal cannot open.")]
     public bool VoiceFeedback { get; set; } = true;
@@ -54,7 +61,8 @@ public sealed class Companion : Mod
 new(s=>s.Enabled?1:0,(s,v)=>s.Enabled=v!=0,0,1),
         new(s=>s.VoiceFeedback?1:0,(s,v)=>s.VoiceFeedback=v!=0,0,1),
         new(s=>(int)s.Appearance.Quality,(s,v)=>s.Appearance.Quality=(PortalQualityMode)v,0,2),
-        new(s=>(int)s.Appearance.Color,(s,v)=>s.Appearance.Color=(PortalColorMode)v,0,16)
+        new(s=>(int)s.Appearance.Color,(s,v)=>s.Appearance.Color=(PortalColorMode)v,0,16),
+        new(s=>(int)s.Appearance.LiveView,(s,v)=>s.Appearance.LiveView=(LiveViewMode)v,0,4)
     };
     internal static readonly (string id,string label)[] Actions = {
 ("Cast","Cast / hold to close")
@@ -137,7 +145,8 @@ new(s=>s.Enabled?1:0,(s,v)=>s.Enabled=v!=0,0,1),
             if(separateColor && i>=6 && i<=8)continue;
             var f=Fields[i];
             int want=f.Read(prefs), offset=4*(i+1);
-            if(want!=last[i] || (initial && i==0 && want==0)){
+            if(want!=last[i] || (initial && i==0 && want==0) ||
+               (initial && Id=="continue" && i==1 && want==1)){ // a hidden address stays hidden
                 view.Write(128+offset,Math.Clamp(want,f.Min,f.Max)-f.Min+1);
                 last[i]=want;
             } else if(view.ReadInt32(128+offset)==0){

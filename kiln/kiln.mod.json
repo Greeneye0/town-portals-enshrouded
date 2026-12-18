@@ -1,14 +1,18 @@
 {
   "id": "town-portal-controls",
-  "name": "Town Portals - Optional Kiln Settings",
+  "name": "Town Portals Settings",
   "author": "GreeneyeDS",
+  "url": "https://www.nexusmods.com/enshrouded/mods/255",
   "side": "client",
   "settingsFor": {
     "engine": "greeneye",
     "id": "town-portal"
   },
   "apiVersion": "0.2",
-  "version": "2.0.12",
+  "version": "2.0.13",
   "entryAssembly": "TownPortalControls.dll",
-  "description": "Open a portal to your Flame Altar and travel back when you're ready."
+  "description": "Adds Town Portals's settings and keys to Kiln. The mod also works without this. Open a portal to your Flame Altar and travel back when you're ready.",
+  "dependencies": {
+    "kiln": ">=0.2.0-dev.33.7"
+  }
 }

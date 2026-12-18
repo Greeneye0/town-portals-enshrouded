@@ -25,6 +25,8 @@ struct Snapshot {
     float exposure{};              // the frame's exposure
     uint64_t tick{};
     bool valid{};
+    // A live frame fills only the top left of its image: width/16 + 128 x height/16. 0: all of it.
+    uint32_t part{};
 };
 // Snapshots taken in the Shroud. The game colours the Shroud dark blue after the point a
 // snapshot is taken from, so these get a similar grade when shown (not kept across reloads).
@@ -362,7 +364,8 @@ bool CompositeCoordinates(void* state,const PortalEndpoint& end,bool live,float 
         else{v[28]=jitter[0];v[29]=jitter[1];v[30]=0;v[31]=0;}
         if(snapshot){
             SnapshotRows(*snapshot,destination,v+32);
-            v[44]=kWindowStart;v[45]=exposureScale;v[46]=1+std::clamp(snow,0.f,1.f); // 1: bound; above it the easter egg's static
+            // 1: bound; above it the easter egg's static; 4 x the part code for a live frame.
+            v[44]=kWindowStart;v[45]=exposureScale;v[46]=1+std::clamp(snow,0.f,1.f)+4.f*float(snapshot->part);
             // 2..3: a live frame. Its fraction carries two things: 0.5 when the view follows the
             // eye (always, but for a dev test), and up to 0.45 more for how much smaller the
             // game renders than it shows (render height over output height, 1 without an

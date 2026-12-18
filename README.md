@@ -4,7 +4,7 @@ Open a portal to your Flame Altar and travel back when you are ready.
 
 ## One ZIP for standalone and Kiln
 
-Download **TownPortals-2.0.12.zip** from [Releases](https://github.com/Greeneye0/town-portals-enshrouded/releases/latest). Kiln is optional. Choose one method.
+Download **TownPortals-2.0.13.zip** from [Releases](https://github.com/Greeneye0/town-portals-enshrouded/releases/latest). Kiln is optional. Choose one method.
 
 **Standalone** — Close the game and copy `dbgcore.dll` and the `greeneye` folder beside `enshrouded.exe`. On Linux or Steam Deck, follow `LINUX.txt`. For a dedicated server, copy `dbgcore.dll` beside `enshrouded_server.exe` and put `mod.json` and `town-portal.dll` in `greeneye/town-portal`. Each player also installs the mod.
 

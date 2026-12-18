@@ -1109,6 +1109,21 @@ struct Candidate {
     float distSq{};
 };
 
+// Whether a portal end of this height on screen (as a part of the screen's) gets the live
+// view: from 7% of it, and then until it is under 5.5%, so it does not switch to and fro.
+bool WorthLiveView(uint64_t portalId,bool field,float height) {
+    static std::array<uint64_t,8> live{};
+    static size_t next=0;
+    const uint64_t key=portalId*2+(field?1:0)+1;
+    for (auto& slot:live) if (slot==key) {
+        if (height>=0.055f) return true;
+        slot=0;return false;
+    }
+    if (height<0.07f) return false;
+    live[next++%live.size()]=key;
+    return true;
+}
+
 void DrawEndpoint(void* widget, const CameraFrame& cam, const Candidate& candidate,
                   Vec3 local,uint32_t texture,uint64_t now) {
     const auto& portal=*candidate.portal;
@@ -1133,13 +1148,23 @@ void DrawEndpoint(void* widget, const CameraFrame& cam, const Candidate& candida
     const bool edgeOn=std::fabs(math::Dot(delta,plane.normal))/dist<0.055f;
     float left=std::numeric_limits<float>::max(),top=left;
     float right=-left,bottom=-left;
+    bool behind=false;
     for (int i=0;i<64;++i) {
         float angle=float(i)*(2*kPi/64);
         Vec3 corner=plane.center+plane.right*(std::cos(angle)*plane.rx)+Vec3{0,std::sin(angle)*plane.ry,0};
         float sx{},sy{},depth{};
-        if (!cam.Project(corner.x,corner.y,corner.z,sx,sy,depth)) return;
+        if (!cam.Project(corner.x,corner.y,corner.z,sx,sy,depth)) { behind=true;continue; }
         left=std::min(left,sx);right=std::max(right,sx);
         top=std::min(top,sy);bottom=std::max(bottom,sy);
+    }
+    if (behind) {
+        // Part of the rim is behind the camera: the viewer is right at the portal, and the lens
+        // is still drawn. Keep asking for the live view if the rest of the rim reaches the screen.
+        if (texture && left<=cam.viewport[0]+cam.viewport[2] && right>=cam.viewport[0] &&
+            top<=cam.viewport[1]+cam.viewport[3] && bottom>=cam.viewport[1])
+            if (auto* registry=WidgetImageRegistry(widget))
+                sceneprobe::LiveImage(portal,candidate.field,registry,now);
+        return;
     }
     // Pad by the lens thickness so a nearly edge-on portal is not culled.
     left-=24;right+=24;
@@ -1151,7 +1176,11 @@ void DrawEndpoint(void* widget, const CameraFrame& cam, const Candidate& candida
     uint32_t liveImage=0;
     // The live view (sceneprobe::LiveImage asks for the second camera; dev-only until 2.0, which
     // left release builds on the waiting picture for ever).
-    if(auto* registry=WidgetImageRegistry(widget))liveImage=sceneprobe::LiveImage(portal,candidate.field,registry,now);
+    // A portal that is small on screen is not worth a second render of the world, once its far
+    // end has a picture of its own to show instead (the live camera takes one).
+    if(WorthLiveView(portal.portalId,candidate.field,(bottom-top)/(cam.viewport[3]*std::max(size,0.03f)))||
+       !sceneprobe::HasOwnPicture(portal,candidate.field))
+        if(auto* registry=WidgetImageRegistry(widget))liveImage=sceneprobe::LiveImage(portal,candidate.field,registry,now);
     // GPU depth compositor: per-pixel occlusion against the game's depth
     // buffer. One full-screen image holds every composited endpoint, so draw
     // it once per HUD frame; endpoints it did not render use the tiles below.

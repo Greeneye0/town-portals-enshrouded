@@ -78,16 +78,24 @@ bool SnapshotUv(vec3 s,out vec2 uv,out float w) {
     uv=vec2(0.5+0.5*n.x,0.5-0.5*n.y);
     return true;
 }
+// The part of the destination image that holds the picture: all of it for a still picture,
+// the top left for a live frame, which is stored at its own size (main, from snap.z).
+// Picture coordinates run 0..1 over that part.
+vec2 gPart=vec2(1);
+vec2 DestSize() { return vec2(textureSize(sampler2D(destination,imageSampler),0))*gPart; }
+vec4 DestFetch(ivec2 at) { return texelFetch(sampler2D(destination,imageSampler),clamp(at,ivec2(0),ivec2(DestSize()+0.5)-1),0); }
+vec3 DestSample(vec2 uv) {
+    vec2 half_texel=vec2(0.5)/DestSize();
+    return textureLod(sampler2D(destination,imageSampler),clamp(uv,half_texel,1.0-half_texel)*gPart,0.0).rgb;
+}
 float SnapshotDepth(vec2 uv) {
-    ivec2 size=textureSize(sampler2D(destination,imageSampler),0);
-    return texelFetch(sampler2D(destination,imageSampler),clamp(ivec2(uv*vec2(size)),ivec2(0),size-1),0).a;
+    return DestFetch(ivec2(uv*DestSize())).a;
 }
 // Filter colour only on the surface whose depth we hit. Ordinary bilinear
 // colour blends foreground and background at an edge, while nearest depth
 // belongs to just one of them; reprojection pulls that fringe off the object.
 vec3 SnapshotColor(vec2 uv,float depth) {
-    ivec2 size=textureSize(sampler2D(destination,imageSampler),0);
-    vec2 pos=uv*vec2(size)-0.5, f=fract(pos);
+    vec2 pos=uv*DestSize()-0.5, f=fract(pos);
     ivec2 base=ivec2(floor(pos));
     vec3 rgb=vec3(0);float weight=0.0;
     // A soft falloff, not a cut: on ground seen at a shallow angle neighbouring texels are
@@ -96,14 +104,14 @@ vec3 SnapshotColor(vec2 uv,float depth) {
     // outline against something metres behind still gets next to nothing from the other side.
     float tolerance=max(0.05,depth*0.02);
     for(int i=0;i<4;++i) {
-        vec4 tap=texelFetch(sampler2D(destination,imageSampler),clamp(base+ivec2(i&1,i>>1),ivec2(0),size-1),0);
+        vec4 tap=DestFetch(base+ivec2(i&1,i>>1));
         float w=((i&1)==0?1.0-f.x:f.x)*(i<2?1.0-f.y:f.y);
         float off=abs(tap.a-depth)/tolerance;
         w*=1.0/(1.0+off*off);
         rgb+=tap.rgb*w;weight+=w;
     }
     if(weight>1e-5)return rgb/weight;
-    return texelFetch(sampler2D(destination,imageSampler),clamp(ivec2(uv*vec2(size)),ivec2(0),size-1),0).rgb;
+    return DestFetch(ivec2(uv*DestSize())).rgb;
 }
 // The view through the portal: the viewer's ray, carried to the other side the way the
 // portal links them (turned about up), traced through the snapshot's depth until it passes
@@ -113,8 +121,7 @@ vec3 SnapshotColor(vec2 uv,float depth) {
 // pixels than the portal covers on screen from afar; one smooth sample per screen pixel then
 // skips most of them and the picture crawls as the frame is re-aimed (2026-11-09).
 vec3 LiveColor(vec2 uv) {
-    vec2 size=vec2(textureSize(sampler2D(destination,imageSampler),0));
-    vec2 texel=vec2(0.5)/size;
+    vec2 size=DestSize();
     // The footprint of a shown pixel, not of a rendered one (gSw's fraction, see
     // CompositeCoordinates): the upscaler gathers the finer detail over frames.
     float fraction=gSw-2.0;
@@ -128,7 +135,7 @@ vec3 LiveColor(vec2 uv) {
     vec3 sum=vec3(0);
     for(int i=0;i<n;++i) for(int j=0;j<n;++j) {
         vec2 o=((float(i)+0.5)/float(n)-0.5)*dx+((float(j)+0.5)/float(n)-0.5)*dy;
-        sum+=textureLod(sampler2D(destination,imageSampler),clamp(uv+o,texel,1.0-texel),0.0).rgb;
+        sum+=DestSample(uv+o);
     }
     vec3 colour=sum/float(n*n);
     // Where the frame is shown about one to one or enlarged, give back some of the edge
@@ -137,10 +144,8 @@ vec3 LiveColor(vec2 uv) {
     // side stayed a little soft next to the player's own view (2026-11-09).
     if(n==1) {
         vec2 t=1.0/size;
-        vec3 around=(textureLod(sampler2D(destination,imageSampler),clamp(uv+vec2(t.x,0.0),texel,1.0-texel),0.0).rgb+
-                     textureLod(sampler2D(destination,imageSampler),clamp(uv-vec2(t.x,0.0),texel,1.0-texel),0.0).rgb+
-                     textureLod(sampler2D(destination,imageSampler),clamp(uv+vec2(0.0,t.y),texel,1.0-texel),0.0).rgb+
-                     textureLod(sampler2D(destination,imageSampler),clamp(uv-vec2(0.0,t.y),texel,1.0-texel),0.0).rgb)*0.25;
+        vec3 around=(DestSample(uv+vec2(t.x,0.0))+DestSample(uv-vec2(t.x,0.0))+
+                     DestSample(uv+vec2(0.0,t.y))+DestSample(uv-vec2(0.0,t.y)))*0.25;
         vec3 edge=colour-around;
         vec3 limit=0.35*max(colour,around)+0.01;
         colour=max(colour+0.7*clamp(edge,-limit,limit),vec3(0.0));
@@ -230,14 +235,14 @@ vec4 Window(vec3 eye,vec3 point) {
         if(distance>=nearest)break;
         distance*=ratio;
     }
-    vec2 texel=vec2(0.5)/vec2(textureSize(sampler2D(destination,imageSampler),0));
+    vec2 texel=vec2(0.5)/DestSize();
     if(hit) {
         gWindowPoint=E+D*nearest;
         // A live frame is seen from almost where it was taken: plain smooth sampling. The
         // depth-matched filter is for an old snapshot seen from elsewhere (it keeps outlines from
         // bleeding); on ground and far land at a shallow angle no neighbour matches, and it
         // fell back to single texels, in streaks (2026-11-09).
-        if(liveFrame) return vec4(textureLod(sampler2D(destination,imageSampler),clamp(uv,texel,1.0-texel),0.0).rgb*gBright,1.0);
+        if(liveFrame) return vec4(DestSample(uv)*gBright,1.0);
         return vec4(SnapshotColor(clamp(uv,texel,1.0-texel),SnapshotDepth(uv))*gBright,1.0);
     }
     // No surface: where the ray heads (far away). Inside the picture that is sky or distant
@@ -283,7 +288,7 @@ vec4 Window(vec3 eye,vec3 point) {
     for(int k=-6;k<=6;++k) {
         for(int j=0;j<2;++j) {
             vec2 e=clamp(edge+along*spread*float(k)/6.0+inward*(0.02+0.06*float(j)),-1.0,1.0);
-            rgb+=textureLod(sampler2D(destination,imageSampler),clamp(vec2(0.5+0.5*e.x,0.5-0.5*e.y),texel,1.0-texel),0.0).rgb;
+            rgb+=DestSample(vec2(0.5+0.5*e.x,0.5-0.5*e.y));
         }
     }
     rgb/=26.0;
@@ -306,7 +311,7 @@ vec3 Underwater(vec3 colour,float level) {
     // How bright the far side is: a few taps over the frame (the water takes on its light).
     float ambient=0.0;
     for(int i=0;i<3;++i) for(int j=0;j<2;++j)
-        ambient+=dot(textureLod(sampler2D(destination,imageSampler),vec2(0.2+0.3*float(i),0.15+0.3*float(j)),0.0).rgb,vec3(0.2126,0.7152,0.0722));
+        ambient+=dot(DestSample(vec2(0.2+0.3*float(i),0.15+0.3*float(j))),vec3(0.2126,0.7152,0.0722));
     ambient*=gBright/6.0;
     vec3 through=exp(-metres*vec3(0.34,0.12,0.14));
     vec3 murk=vec3(0.16,0.42,0.38)*ambient*0.45;
@@ -524,6 +529,11 @@ void main() {
     // snap.y: the brightness; negative for a wavy picture: below -10 a waiting picture (its
     // brightness is the rest), else the live view settling (1 + the value = how wavy still).
     gSw=snap.w;gInner=gSw>5.0;if(gInner)gSw-=4.0;
+    // snap.z: 1 when a picture is bound, plus the static's strength, plus 4 x the part code
+    // (width and height in 16s: width + 128 x height) when only part of the image holds it.
+    float part=floor(snap.z/4.0);
+    gPart=part>0.0?vec2(mod(part,128.0),floor(part/128.0))*16.0/vec2(textureSize(sampler2D(destination,imageSampler),0)):vec2(1);
+    float bound=snap.z-4.0*part;
     gBright=snap.y;gWave=0.0;
     if(snap.y<0.0) {
         float y=-snap.y;
@@ -687,7 +697,7 @@ void main() {
             }
             // The easter egg's static (snap.z above 1 by its strength, portal_easter.h): grey TV
             // snow on the lens, a new frame every 1/24 s, as bright as the view behind it.
-            float snowAmount=clamp(snap.z-1.0,0.0,1.0);
+            float snowAmount=clamp(bound-1.0,0.0,1.0);
             if(snowAmount>0.001) {
                 vec2 cell=floor(uv*vec2(80.0,110.0));
                 float n=fract(sin(dot(cell+floor(t*24.0)*vec2(17.0,31.0),vec2(12.9898,78.233)))*43758.5453);
@@ -704,7 +714,7 @@ void main() {
             // view where a dark hole stood). Elsewhere the dark mist.
             if(gInner&&gSw>1.5&&w.a<0.5) {
                 vec2 fit=clamp(vec2(0.5+0.47*uv.x/max(s,0.01),0.5-0.47*uv.y/max(s,0.01)),0.01,0.99);
-                w=vec4(textureLod(sampler2D(destination,imageSampler),fit,0.0).rgb*gBright*0.85,1.0);
+                w=vec4(DestSample(fit)*gBright*0.85,1.0);
             }
             if(gSw>1.5) interior*=mix(1.0,0.07,(1.0-w.a)*smoothstep(0.55,1.0,form));
             interior*=1.0-(gSw>1.5?1.0:0.85)*see;

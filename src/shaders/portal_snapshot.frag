@@ -17,6 +17,10 @@ void main() {
     vec2 frame=ndc*snap.xy;                       // NDC, y up
     vec2 uv=vec2(0.5+0.5*frame.x,0.5-0.5*frame.y);
     ivec2 size=textureSize(sampler2D(sceneDepth,imageSampler),0);
+    // A live view's frame (snap.z 1) is copied texel for texel into the top left of the
+    // stored image; portal_composite.frag reads just that part.
+    bool live=snap.z>0.5;
+    if(live) uv=gl_FragCoord.xy/vec2(size);
     ivec2 pixel=clamp(ivec2(uv*vec2(size)),ivec2(0),size-1);
     float d=texelFetch(sampler2D(sceneDepth,imageSampler),pixel,0).r;
     // A captured texel stores ONE surface depth. Filtering colour across a
@@ -24,9 +28,12 @@ void main() {
     // then leaves a detached blue halo. Resample only colour from this surface,
     // with colour and depth fetched from exactly the same native pixels. The
     // portal is anti-aliased later, after its geometry has been reprojected.
+    vec3 rgb=vec3(0);
+    if(live) rgb=texelFetch(sampler2D(frameColor,imageSampler),pixel,0).rgb;
+    else {
     vec2 position=uv*vec2(size)-0.5, f=fract(position);
     ivec2 base=ivec2(floor(position));
-    vec3 rgb=vec3(0);float weight=0.0;
+    float weight=0.0;
     for(int i=0;i<4;++i) {
         ivec2 at=clamp(base+ivec2(i&1,i>>1),ivec2(0),size-1);
         float depth=texelFetch(sampler2D(sceneDepth,imageSampler),at,0).r;
@@ -37,9 +44,7 @@ void main() {
         weight+=w;
     }
     rgb=weight>1e-5?rgb/weight:texelFetch(sampler2D(frameColor,imageSampler),pixel,0).rgb;
-    // A live view's frame (snap.z 1) is already anti-aliased and is shown from where it was
-    // taken: plain smooth sampling, with the depth still one surface's.
-    if(snap.z>0.5) rgb=textureLod(sampler2D(frameColor,imageSampler),uv,0.0).rgb;
+    }
     float z=60000.0;                              // sky: never reached
     if(d>0.0) {
         // Reconstruct the depth at the native sample's centre, not at the

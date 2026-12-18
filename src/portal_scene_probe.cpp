@@ -31,6 +31,11 @@
 namespace portal::sceneprobe {
 namespace {
 #ifdef TOWN_PORTAL_DEV
+constexpr bool kDevLog=true;   // repeating diagnostics written from the render thread
+#else
+constexpr bool kDevLog=false;
+#endif
+#ifdef TOWN_PORTAL_DEV
 inline bool DevFlagExists(const wchar_t* path) { return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES; }
 inline FILE* DevOpenA(const char* path, const char* mode) { return std::fopen(path, mode); }
 inline FILE* DevOpenW(const wchar_t* path, const wchar_t* mode) { return _wfopen(path, mode); }
@@ -487,7 +492,7 @@ float OwnedAspect() {return float(g_ownedSize.width)/float(g_ownedSize.height);}
 // The size for an opening that reaches (in the second camera's own frame, as tangents from its
 // centre, margin included) reachX to each side and reachY up and down: as many pixels as the
 // player's view has over the same angle, in steps of 128, grown at once and shrunk only after
-// a second and a half of a clearly smaller need (each change makes the game resize its images).
+// four seconds of a clearly smaller need (each change makes the game resize its images).
 void ChooseOwnedSize(float reachX,float reachY,float cosine) {
     auto& o=g_ownedSize;
     if(o.fixed||!o.able||!(o.mainDensity>1.f)){o.wantWidth=kOwnedWidth;o.wantHeight=kOwnedHeight;return;}
@@ -508,7 +513,7 @@ void ChooseOwnedSize(float reachX,float reachY,float cosine) {
         o.wantWidth=std::max(width,o.wantWidth);o.wantHeight=std::max(height,o.wantHeight);o.smallerSince=0;
     } else if(uint64_t(width)*height*10u<uint64_t(o.wantWidth)*o.wantHeight*8u){
         if(!o.smallerSince)o.smallerSince=now;
-        else if(now-o.smallerSince>1500){o.wantWidth=width;o.wantHeight=height;o.smallerSince=0;}
+        else if(now-o.smallerSince>4000){o.wantWidth=width;o.wantHeight=height;o.smallerSince=0;}
     } else o.smallerSince=0;
 }
 // Before the second camera's frame: the size it is to render at (RenderScaleHook applies it).
@@ -529,7 +534,9 @@ void ApplyOwnedSize(bool live) {
     auto* state=g_target&&g_target->view?At<uint8_t*>(g_target->view,kViewState):nullptr;
     // Only a view made with the feature, of the size this was written for.
     o.able=g_renderScale&&state&&(At<uint32_t>(state,0x10)&0x4000000u)&&At<uint64_t>(state,kStateFullSize)==(uint64_t(kOwnedHeight)<<32|kOwnedWidth);
-    if(o.able&&live&&!o.fixed){width=o.forcedWidth?o.forcedWidth:o.wantWidth;height=o.forcedHeight?o.forcedHeight:o.wantHeight;}
+    // A still picture for the end (FarShot) is taken at the full size: it is shown over the whole
+    // of its image, and one taken at the small size of a distant portal (256 x 384) was a blur.
+    if(o.able&&live&&!o.fixed&&!g_farShot.active){width=o.forcedWidth?o.forcedWidth:o.wantWidth;height=o.forcedHeight?o.forcedHeight:o.wantHeight;}
     if(width!=o.width||height!=o.height){
         ++o.changes;
         if(o.changes<=20||o.changes%100==0){
@@ -1783,7 +1790,7 @@ bool AimAtExit(uint8_t* pose,math::Vec3 right,math::Vec3 up,math::Vec3 forward,f
         };
         snap(r);snap(u);snap(f);
         static uint64_t told=0;
-        if(const uint64_t now=GetTickCount64();now-told>5000){
+        if(const uint64_t now=GetTickCount64();kDevLog&&now-told>5000){
             told=now;char line[200]{};
             std::snprintf(line,sizeof(line),"Town Portal: aim axes: right %d (%.4f), up %d (%.4f), forward %d (%.4f); q %.3f %.3f %.3f %.3f",
                           picks[0],bests[0],picks[1],bests[1],picks[2],bests[2],x,y,z,w);
@@ -4161,7 +4168,7 @@ void RenderOwnedOnce(void* context,void* input) {
                 } else {turn=can&&!turn;second=turn;g_liveNoStore=false;}
                 g_liveAlternating=can;
                 static uint64_t toldAt=0;
-                if(can&&now-toldAt>2000){
+                if(kDevLog&&can&&now-toldAt>2000){
                     toldAt=now;char line[260]{};
                     std::snprintf(line,sizeof(line),"Town Portal: turns: first captures %llu skipped %llu valid %d ready %d age %llu ms; second captures %llu skipped %llu valid %d ready %d age %llu ms; frame %ux%u want %ux%u",
                         g_liveView.captures,g_liveView.skipped,int(g_liveView.snapshot.valid),int(g_liveView.ready),now-std::min(now,g_liveView.snapshot.tick),
@@ -4260,7 +4267,7 @@ void RenderOwnedOnce(void* context,void* input) {
             ApplyOwnedSize(destination&&GetTickCount64()<g_liveUntil);
             {   // Dev: the render input's view mask and focus fields, far against player's.
                 static uint64_t toldAt=0;
-                if(const uint64_t t=GetTickCount64();t-toldAt>15000){
+                if(const uint64_t t=GetTickCount64();kDevLog&&t-toldAt>15000){
                     toldAt=t;char line[300]{};
                     uint8_t* in=const_cast<uint8_t*>(static_cast<const uint8_t*>(input));
                     std::snprintf(line,sizeof(line),"Town Portal: render input: far +0x78 %x %x %x %x, +0x2a8 %x %x %x; player's +0x78 %x %x %x %x, +0x2a8 %x %x %x",
@@ -4448,8 +4455,9 @@ bool SnapshotPose(const void* input,SnapshotRequest& r) {
 // Whether this frame of the second camera is a FarShot frame (see FarShot): if so the pose is
 // the snapshot camera's at `to`, the far end. Called from RenderOwnedOnce with the player's input.
 // Starts a FarShot when an end in sight has been live and settled for 2 s and has no picture of
-// its own from the last two minutes: the first end, or the second while two take turns (their
+// its own from the last ten minutes: the first end, or the second while two take turns (their
 // turns pause for the shot's few frames). Render thread, before the end of the frame is chosen.
+uint64_t g_farShotFailedAt{}; // not stored: the next try waits (each resizes the second camera's frame)
 void FarShotChoose(const void* input) {
     const uint64_t now=GetTickCount64();
     static bool wasReady=false;static uint64_t readySince=0;
@@ -4466,13 +4474,14 @@ void FarShotChoose(const void* input) {
     }
     static uint64_t lastShot=0;
     // Half a second after the end shows live (the far side has settled by then: "ready").
-    if(!ready||now-readySince<500||now-lastShot<1500)return;
+    if(!ready||now-readySince<500||now-lastShot<1500||(g_farShotFailedAt&&now-g_farShotFailedAt<10000))return;
     auto due=[&](const PortalInstance& p,bool field){
         if(!p.active)return false;
         const PortalEndpoint to=field?p.baseEnd:p.fieldEnd.Turned();
         for(const auto& d:g_farShotsDone){
             const float dx=d.x-to.wx,dz=d.z-to.wz;
-            if(d.tick&&d.portalId==p.portalId&&d.field==field&&dx*dx+dz*dz<0.25f&&now-d.tick<120000)return false;
+            if(d.tick&&d.portalId==p.portalId&&d.field==field&&dx*dx+dz*dz<0.25f&&
+               now-d.tick<(FindSnapshot(to)>=0?600000u:120000u))return false; // sooner if its picture was dropped
         }
         return true;
     };
@@ -4506,6 +4515,7 @@ bool FarShotFrame(const void* input,const PortalEndpoint& to,uint8_t* pose) {
 }
 extern int g_farShotWhy;
 void FarShotDoneNow(bool stored) {
+    g_farShotFailedAt=stored?0:GetTickCount64();
     if(!stored){
         static uint64_t told=0;
         if(const uint64_t now=GetTickCount64();now-told>5000){
@@ -4764,11 +4774,21 @@ void LiveCapture(void* scope,uint8_t* state,const ImageView& frame,float exposur
     taken.x=end.wx;taken.y=end.wy;taken.z=end.wz;taken.nx=end.nx;taken.nz=end.nz;
     float rows[12]{};
     SnapshotRows(taken,end,rows);
-    float vertices[3*kVertexFloats]{};
-    const float xy[3][2]={{-1,-1},{-1,3},{3,-1}};
-    for(int i=0;i<3;++i){
-        float* v=vertices+i*kVertexFloats;v[0]=xy[i][0];v[1]=xy[i][1];
-        std::memcpy(v+8,local,sizeof(local));std::memcpy(v+40,rows+8,4*sizeof(float));v[44]=1;v[45]=1;v[46]=1; // whole frame, smooth
+    // The frame is copied texel for texel into the top left of the stored image (two
+    // triangles over just that part). Stretched over the whole image, as it was, a 512 x 768
+    // frame was blown up to 2048 x 1024: softer, and millions of pixels more to fill and read.
+    if(info.width>kSnapshotWidth||info.height>kSnapshotHeight||info.width%16||info.height%16){
+        static bool told=false;
+        if(!told){told=true;greeneye::Host()->log("Town Portal: live view: the second camera's frame has an unexpected size; not stored");}
+        ++l.skipped;return;
+    }
+    const float right1=-1.f+2.f*float(info.width)/float(kSnapshotWidth);
+    const float bottom1=1.f-2.f*float(info.height)/float(kSnapshotHeight); // y runs up here
+    const float xy[2][3][2]={{{-1,bottom1},{-1,1},{right1,bottom1}},{{right1,bottom1},{-1,1},{right1,1}}};
+    float vertices[2][3*kVertexFloats]{};
+    for(int t=0;t<2;++t)for(int i=0;i<3;++i){
+        float* v=vertices[t]+i*kVertexFloats;v[0]=xy[t][i][0];v[1]=xy[t][i][1];
+        std::memcpy(v+8,local,sizeof(local));std::memcpy(v+40,rows+8,4*sizeof(float));v[44]=1;v[45]=1;v[46]=1; // live frame
     }
     uint64_t access=0x400;
     Native<void(*)(void*,const void*,uint8_t,const uint64_t*)>(0x4cf00)(scope,&frame,7,&access);
@@ -4784,14 +4804,16 @@ void LiveCapture(void* scope,uint8_t* state,const ImageView& frame,float exposur
     void* descriptor=Native<void*(*)(void*,void*,const void*)>(0x102a630)(At<void*>(graph,0),At<void*>(graph,0x10),set);
     auto* command=CompositeCommand(scope,5,0x10);At<void*>(command,8)=c.capturePipeline;
     command=CompositeCommand(scope,7,0x38);At<void*>(command,8)=c.layout;At<void*>(command,0x10)=descriptor;At<uint16_t>(command,0x30)=1;
-    bool drawn=false;
-    if(auto* mapped=Native<float*(*)(void*,void*,int)>(0x148a50)(scope,c.vertices,3)){
-        std::memcpy(mapped,vertices,sizeof(vertices));drawn=true;
-    }
+    int drawn=0;
+    for(const auto& triangle:vertices)
+        if(auto* mapped=Native<float*(*)(void*,void*,int)>(0x148a50)(scope,c.vertices,3)){
+            std::memcpy(mapped,triangle,sizeof(triangle));++drawn;
+        }
     Native<void(*)(void*)>(0x6c960)(scope);
-    if(!drawn){++l.skipped;return;}
+    if(drawn!=2){++l.skipped;return;}
     taken.image=drawTarget;taken.cx=l.cameraShown.x;taken.cy=l.cameraShown.y;taken.cz=l.cameraShown.z;
     taken.exposure=exposure;taken.tick=GetTickCount64();taken.valid=true;
+    taken.part=info.width/16u+128u*(info.height/16u);
     l.snapshot=taken;l.portalId=l.armedPortal;l.field=l.armedField;g_liveFrameNo=g_frameNo;
     if(!l.captures++)greeneye::Host()->log("Town Portal: live view: first frame stored for the portal");
     g_liveRefresh=&l;g_liveRefreshJittered=jittered;
@@ -5981,6 +6003,9 @@ bool Init(const GreeneyeHost* host) {
     // alone no longer need a new name: they rebuild the pipelines). v7: 52-float vertices.
     g_composite=static_cast<CompositeState*>(host->keep("portal-gpu-composite-v8",sizeof(CompositeState)));
     if(!g_composite)return false;
+    // Snapshot::part sits in what was unused padding (same size, same name): a kept still
+    // picture always fills its image, whatever an older build left in those bytes.
+    for(auto& s:g_composite->snapshots)s.part=0;
     g_sharedGpu=static_cast<SharedGpuState*>(host->keep("portal-shared-snapshot-gpu-v1",sizeof(SharedGpuState)));
     if(!g_sharedGpu)return false;
     g_gagGpu=static_cast<GagGpuState*>(host->keep("portal-easter-gpu-v1",sizeof(GagGpuState)));
@@ -6352,6 +6377,16 @@ uint32_t LiveImage(const PortalInstance& portal,bool fieldSide,void* registry,ui
 uint32_t ProbeImage(void* registry,uint64_t now,uint32_t source) {
     std::lock_guard lock(g_lock);
     return RegisterProbeImage(registry,now,source);
+}
+// Whether the end this one leads to has a picture of its own to show (not a region's default,
+// which stays hidden with the live view on: the portal would be a dark cloud).
+bool HasOwnPicture(const PortalInstance& portal,bool field) {
+    std::lock_guard lock(g_lock);
+    if(!g_composite)return false;
+    bool shroud=false;
+    if(SharedSnapshot(portal,field,shroud))return true;
+    const int slot=FindSnapshot(field?portal.baseEnd:portal.fieldEnd.Turned());
+    return slot>=0&&!g_snapshotDefault[slot];
 }
 uint32_t CompositeImage(const PortalInstance& portal,bool field,uint32_t tint,void* registry,uint64_t now) {
     std::lock_guard lock(g_lock);
