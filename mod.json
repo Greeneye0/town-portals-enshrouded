@@ -1,5 +1,6 @@
 {
   "id": "town-portal",
+  "kilnSharedFunctions": "engine",
   "name": "Town Portals",
   "version": "2.0.13",
   "dll": "town-portal.dll",
