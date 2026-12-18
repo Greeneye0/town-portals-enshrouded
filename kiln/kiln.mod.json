@@ -9,7 +9,7 @@
     "id": "town-portal"
   },
   "apiVersion": "0.2",
-  "version": "2.0.13",
+  "version": "2.0.14",
   "entryAssembly": "TownPortalControls.dll",
   "description": "Adds Town Portals's settings and keys to Kiln. The mod also works without this. Open a portal to your Flame Altar and travel back when you're ready.",
   "dependencies": {
