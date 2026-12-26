@@ -6184,10 +6184,14 @@ bool Init(const GreeneyeHost* host) {
     // Optional: renderView's call into the upscaler (0x13d5ab -> 0x11a870). Without it
     // The stack slot it tests is wildcarded: 0x4b04 until the 2026-12-03 hotfix, 0x4934 since.
     // portals are drawn over the finished frame.
+    // A call site's target as the game has it, read through any other mod's redirect of the
+    // same call (under Kiln The Worst Map Mod redirects the upscaler call before this runs).
+    auto gameCall=[host](const uint8_t* site,int32_t& delta){uint8_t call[5]{};host->read(site,call,sizeof(call));
+        std::memcpy(&delta,call+1,4);return call[0]==0xe8;};
     if(host->redirectCall){
         if(auto* found=ProbeAt(tp_layout::kProbe_upscaleSite)){
-            auto* site=found+16;int32_t delta=0;std::memcpy(&delta,site+1,4);
-            if(host->generation>1||site+5+delta==natives::At(0x11a870))
+            auto* site=found+16;int32_t delta=0;const bool isCall=gameCall(site,delta);
+            if(host->generation>1||(isCall&&site+5+delta==natives::At(0x11a870)))
                 g_upscaleNext=reinterpret_cast<UpscaleFn>(host->redirectCall(site,reinterpret_cast<void*>(UpscaleHook)));
         }
     }
@@ -6195,9 +6199,10 @@ bool Init(const GreeneyeHost* host) {
     // local_player_hide: movss xmm6,[rax+14a4] / subss xmm6,[rax+1494] / call threshold.
     if(host->redirectCall){
         if(auto* found=ProbeAt(tp_layout::kProbe_hideThreshold)){
-            auto* site=found+16;int32_t delta=0;std::memcpy(&delta,site+1,4);
-            const uint8_t* target=site+5+delta;
-            if(host->generation>1||(target[0]==0xF3&&target[1]==0x0F&&target[2]==0x10&&target[3]==0x05))
+            auto* site=found+16;int32_t delta=0;const bool isCall=gameCall(site,delta);
+            const uint8_t* target=site+5+delta;uint8_t head[4]{};
+            if(isCall)host->read(target,head,sizeof(head));
+            if(host->generation>1||(isCall&&head[0]==0xF3&&head[1]==0x0F&&head[2]==0x10&&head[3]==0x05))
                 g_hideThresholdNext=reinterpret_cast<ThresholdFn>(host->redirectCall(site,reinterpret_cast<void*>(HideThresholdHook)));
         }
     }
@@ -6205,9 +6210,9 @@ bool Init(const GreeneyeHost* host) {
     if(host->redirectCall){
         if(auto* found=ProbeAt(tp_layout::kProbe_equipmentCall)){
             auto* site=found+snapshot::hide::callOffset;
-            int32_t delta=0;std::memcpy(&delta,site+1,4);
+            int32_t delta=0;const bool isCall=gameCall(site,delta);
             const auto* target=ProbeAt(tp_layout::kProbe_equipmentTarget);
-            if(site==natives::At(snapshot::hide::callRva)&&site[0]==0xe8&&
+            if(site==natives::At(snapshot::hide::callRva)&&isCall&&
                target==natives::At(snapshot::hide::targetRva)&&
                (host->generation>1||site+5+delta==target))
                 g_equipmentHideNext=reinterpret_cast<EquipmentHideFn>(host->redirectCall(site,reinterpret_cast<void*>(EquipmentHideHook)));

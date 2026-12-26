@@ -9,7 +9,7 @@
     "id": "town-portal"
   },
   "apiVersion": "0.2",
-  "version": "2.0.14",
+  "version": "2.0.15",
   "entryAssembly": "TownPortalControls.dll",
   "description": "Open a portal to your Flame Altar and travel back when you're ready.",
   "dependencies": {

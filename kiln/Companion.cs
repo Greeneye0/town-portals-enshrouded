@@ -73,9 +73,6 @@ new(s=>s.Enabled?1:0,(s,v)=>s.Enabled=v!=0,0,1),
     MemoryMappedFile? file;
     MemoryMappedViewAccessor view = null!;
     ModConfig<Preferences> config = null!;
-    MenuEntry? button;
-    bool? displayed;
-    int requested;
     long next;
     bool initial = true;
 
@@ -91,16 +88,6 @@ new(s=>s.Enabled?1:0,(s,v)=>s.Enabled=v!=0,0,1),
         view.WriteArray(0,new byte[1536],0,1536);
         if(last[0]==0) view.Write(132,1);
         Context.Tick.Pre+=Tick;
-    }
-
-    void ShowSwitch(bool enabled)
-    {
-        if(displayed==enabled)return;
-        string text=(enabled?"Disable ":"Enable ")+"Town Portals";
-        Action click=()=>System.Threading.Interlocked.Exchange(ref requested,enabled?1:2);
-        if(button==null)button=Ui.Menus.Add(MenuLocation.PauseMenu,text,click);
-        else {button.Text=text;button.OnClick=click;}
-        displayed=enabled;
     }
 
     internal static string DefaultKey(int k)
@@ -166,13 +153,10 @@ new(s=>s.Enabled?1:0,(s,v)=>s.Enabled=v!=0,0,1),
         if(now<next)return;
         next=now+150;
         if(view.ReadInt32(0)!=1)return;
-        int change=System.Threading.Interlocked.Exchange(ref requested,0);
-        if(change!=0) Fields[0].Write(config.Value,change-1);
         bool dirty=Sync(view,config.Value,last,initial,Id=="radiance");
         
         initial=false;
-        if(view.ReadInt32(132)==0)ShowSwitch(view.ReadInt32(4)!=0);
-        if(dirty || change!=0)config.Save();
+        if(dirty)config.Save();
         while(keys.Count<Actions.Length){
             int i=keys.Count;
             var a=Actions[i];
@@ -188,7 +172,6 @@ new(s=>s.Enabled?1:0,(s,v)=>s.Enabled=v!=0,0,1),
             }
             string label=a.label+(extra.Length>0?" ("+extra+")":"");
             var key=KeyBindings.Register(Id+"."+a.id,primary,null,label,Title);
-            if(Id=="find")key.Consume=false;
             keys.Add(key);
             defaults.Add(primary=="None"?0:code);
         }
@@ -203,15 +186,11 @@ new(s=>s.Enabled?1:0,(s,v)=>s.Enabled=v!=0,0,1),
     public override void OnUnload()
     {
         Context.Tick.Pre-=Tick;
-        button?.Dispose();
         foreach(var key in keys)key.Dispose();
         keys.Clear();
         defaults.Clear();
         view?.Dispose();
         file?.Dispose();
-        button=null;
-        displayed=null;
-        requested=0;
         initial=true;
     }
 }
